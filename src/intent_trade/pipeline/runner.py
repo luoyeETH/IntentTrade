@@ -78,6 +78,44 @@ class Pipeline:
             max_signal_age_hours=self.settings.analysis.pending_signal_ttl_hours,
         )
         self.reporter = PerformanceReporter(self.storage)
+        self.ensure_kols_seeded()
+
+    def ensure_kols_seeded(self) -> None:
+        """Bootstrap SQLite KOL subscriptions from settings.yaml on first run."""
+        if not hasattr(self.storage, "seed_kols_once"):
+            return
+        if self.storage.kols_seeded():
+            return
+        configured = list(getattr(self.settings, "kols", []) or [])
+        source = (getattr(getattr(self.settings, "twitter", None), "source", "mock") or "mock").lower()
+        enabled_only = [k for k in configured if getattr(k, "enabled", True)]
+        if source == "mock":
+            to_seed = enabled_only or configured
+        else:
+            # In live mode avoid cluttering subscriptions with disabled mock demo accounts
+            to_seed = enabled_only
+        from intent_trade.models.domain import KOL as KOLModel
+
+        seed_models = [
+            k
+            if isinstance(k, KOLModel)
+            else KOLModel(
+                username=getattr(k, "username", ""),
+                display_name=getattr(k, "display_name", ""),
+                weight=float(getattr(k, "weight", 1.0) or 1.0),
+                enabled=bool(getattr(k, "enabled", True)),
+            )
+            for k in to_seed
+            if getattr(k, "username", "")
+        ]
+        self.storage.seed_kols_once(seed_models)
+
+    def active_kol_usernames(self) -> list[str]:
+        """Return currently enabled KOL handles (DB-backed, live across restarts)."""
+        if hasattr(self.storage, "list_kols"):
+            self.ensure_kols_seeded()
+            return [k.username for k in self.storage.list_kols(enabled_only=True)]
+        return [k.username for k in self.settings.kols if k.enabled]
 
     def run(
         self,
@@ -122,30 +160,135 @@ class Pipeline:
         }
         return summary
 
-    def ingest(self) -> list:
-        usernames = [
-            k.username for k in self.settings.kols if k.enabled
-        ]
-        console.print(f"[dim]fetching {usernames} ...[/dim]")
+    def ingest_kol(
+        self,
+        username: str,
+        *,
+        limit: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Fetch and archive posts for a single KOL, updating subscription status."""
+        handle = username.lstrip("@").strip()
+        fetch_limit = limit or self.settings.twitter.max_posts_per_kol
+        if self.feed_error and isinstance(self.feed, UnavailableSocialFeed):
+            if hasattr(self.storage, "record_kol_fetch"):
+                self.storage.record_kol_fetch(
+                    handle, status="error", new_count=0, error=self.feed_error
+                )
+            raise RuntimeError(self.feed_error)
         try:
-            posts = self.feed.fetch_kols(
-                usernames, limit_per_user=self.settings.twitter.max_posts_per_kol
+            posts = self.feed.fetch_user_posts(handle, limit=fetch_limit)
+        except Exception as exc:
+            err = str(exc)
+            if hasattr(self.storage, "record_kol_fetch"):
+                self.storage.record_kol_fetch(
+                    handle, status="error", new_count=0, error=err
+                )
+            raise RuntimeError(err) from exc
+
+        new_posts: list[SocialPost] = []
+        author_display = ""
+        for p in posts:
+            if not author_display and p.author_display_name:
+                author_display = p.author_display_name
+            if self.storage.insert_post(p):
+                new_posts.append(p)
+        if hasattr(self.storage, "record_kol_fetch"):
+            self.storage.record_kol_fetch(
+                handle,
+                status="ok",
+                new_count=len(new_posts),
+                error="",
+                display_name=author_display,
             )
+        return {
+            "username": handle,
+            "fetched": len(posts),
+            "new_posts": new_posts,
+            "posts": posts,
+        }
+
+    def ingest(self, usernames: Optional[list[str]] = None) -> list:
+        targets = (
+            [u.lstrip("@").strip() for u in usernames if str(u).strip()]
+            if usernames is not None
+            else self.active_kol_usernames()
+        )
+        if not targets:
+            self.feed_error = ""
+            return []
+        console.print(f"[dim]fetching {targets} ...[/dim]")
+        limit = self.settings.twitter.max_posts_per_kol
+
+        # Isolate per-KOL errors when the feed supports single-user fetching,
+        # while staying compatible with minimal test doubles exposing only fetch_kols.
+        if hasattr(self.feed, "fetch_user_posts") and not isinstance(
+            self.feed, UnavailableSocialFeed
+        ):
+            new_all: list[SocialPost] = []
+            errors: list[str] = []
+            succeeded = 0
+            for handle in targets:
+                try:
+                    res = self.ingest_kol(handle, limit=limit)
+                    new_all.extend(res["new_posts"])
+                    succeeded += 1
+                except RuntimeError as exc:
+                    err = str(exc)
+                    errors.append(f"@{handle}: {err}")
+                    console.print(f"[red]fetch @{handle} failed: {err}[/red]")
+            if succeeded == 0 and errors:
+                self.feed_error = "; ".join(errors[:3])
+            else:
+                self.feed_error = ""
+            return new_all
+
+        try:
+            posts = self.feed.fetch_kols(targets, limit_per_user=limit)
         except RuntimeError as exc:
             self.feed_error = str(exc)
             console.print(f"[red]feed unavailable: {self.feed_error}[/red]")
+            if hasattr(self.storage, "record_kol_fetch"):
+                for handle in targets:
+                    self.storage.record_kol_fetch(
+                        handle, status="error", new_count=0, error=self.feed_error
+                    )
             return []
         self.feed_error = ""
         new = []
+        new_by_kol: dict[str, int] = {h.lower(): 0 for h in targets}
+        display_by_kol: dict[str, str] = {}
         for p in posts:
+            k = p.author_username.lstrip("@").lower()
+            if p.author_display_name and k not in display_by_kol:
+                display_by_kol[k] = p.author_display_name
             if self.storage.insert_post(p):
                 new.append(p)
+                new_by_kol[k] = new_by_kol.get(k, 0) + 1
+        if hasattr(self.storage, "record_kol_fetch"):
+            for handle in targets:
+                k = handle.lower()
+                self.storage.record_kol_fetch(
+                    handle,
+                    status="ok",
+                    new_count=new_by_kol.get(k, 0),
+                    error="",
+                    display_name=display_by_kol.get(k, ""),
+                )
         return new
 
-    def pending_posts(self, limit: int = 500) -> list[SocialPost]:
+    def pending_posts(self, limit: int = 500, kol: Optional[str] = None) -> list[SocialPost]:
         """Return posts without a persisted signal or descriptive note."""
 
-        existing_posts = self.storage.list_posts(limit=limit)
+        if hasattr(self.storage, "pending_post_ids"):
+            ids = self.storage.pending_post_ids(kol=kol)
+            if limit and len(ids) > limit:
+                ids = ids[:limit]
+            posts_map = self.storage.get_posts_by_ids(ids)
+            pending = [posts_map[pid] for pid in ids if pid in posts_map]
+            pending.sort(key=lambda item: item.created_at)
+            return pending
+
+        existing_posts = self.storage.list_posts(username=kol, limit=limit)
         done_post_ids = {s.post_id for s in self.storage.list_signals()}
         done_post_ids.update(
             n.post_id for n in self.storage.list_notes(limit=max(1000, limit))
@@ -580,6 +723,10 @@ class Pipeline:
         return signals, notes
 
     def _post_time(self, post_id: str):
+        if hasattr(self.storage, "get_post"):
+            post = self.storage.get_post(post_id)
+            if post is not None:
+                return post.created_at
         for p in self.storage.list_posts(limit=500):
             if p.id == post_id:
                 return p.created_at

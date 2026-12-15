@@ -231,7 +231,7 @@ def poll(
     console.print(
         f"[bold]poll[/bold] source={settings.twitter.source} every {sec}s, "
         f"limit={lim}, max_analyze={max_analyze}, kols="
-        + ",".join(k.username for k in settings.kols if k.enabled)
+        + ",".join(pipe.active_kol_usernames())
     )
     n = 0
     while True:

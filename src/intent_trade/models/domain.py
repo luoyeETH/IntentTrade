@@ -104,6 +104,14 @@ class KOL(BaseModel):
     display_name: str = ""
     weight: float = 1.0
     enabled: bool = True
+    notes: str = ""
+    tags: list[str] = Field(default_factory=list)
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    last_fetched_at: Optional[datetime] = None
+    last_fetch_status: str = "idle"  # idle | ok | error
+    last_fetch_error: str = ""
+    last_fetch_new_count: int = 0
 
 
 class SocialPost(BaseModel):

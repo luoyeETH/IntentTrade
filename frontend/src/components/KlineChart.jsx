@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ExternalLink } from "lucide-react";
-import { classNames, dirLabel, dirToken, fmt, stateLabel, timeText } from "../utils.js";
+import { classNames, dirLabel, dirToken, fmtPrice, stateLabel, timeText, tradeStatusLabel } from "../utils.js";
 
 function dayValue(unixSeconds) {
   const date = new Date(Number(unixSeconds) * 1000);
@@ -48,14 +48,14 @@ function EventTooltip({ hover }) {
   const direction = dirToken(event.direction);
   const text = event.post_text || event.source_text || event.summary || "（无事件详情）";
   const levels = [
-    event.entry_price != null ? `入场 ${fmt(event.entry_price)}` : null,
-    event.stop_loss != null ? `SL ${fmt(event.stop_loss)}` : null,
-    event.take_profit != null ? `TP ${fmt(event.take_profit)}` : null,
+    event.entry_price != null ? `入场 ${fmtPrice(event.entry_price)}` : null,
+    event.stop_loss != null ? `SL ${fmtPrice(event.stop_loss)}` : null,
+    event.take_profit != null ? `TP ${fmtPrice(event.take_profit)}` : null,
   ].filter(Boolean);
   const url = /^https?:\/\//i.test(String(event.post_url || "")) ? event.post_url : "";
   return <div className="chart-event-tooltip" style={{ left: hover.left, top: hover.top }}>
     <div className="tooltip-head"><span className={classNames("direction", direction)}>{dirLabel(direction)}</span><span>{tooltipKind(event)}</span>{event.kol ? <span className="mono">@{event.kol}</span> : null}<time>{timeText(eventDate(event.time), "Asia/Shanghai", true)}</time></div>
-    {event.state ? <div className="tooltip-state"><span className={classNames("state", event.state)}>{stateLabel(event.state)}</span></div> : null}
+    {event.state ? <div className="tooltip-state"><span className={classNames("state", event.state)}>{stateLabel(event.state)}</span></div> : event.status ? <div className="tooltip-state"><span className={classNames("trade-state", event.status)}>{tradeStatusLabel(event.status)}</span></div> : null}
     <p>{String(text).slice(0, 420)}</p>
     {levels.length ? <div className="tooltip-levels">{levels.join(" · ")}</div> : null}
     {hover.events.length > 1 ? <div className="tooltip-more">同一根 K 线另有 {hover.events.length - 1} 条事件</div> : null}

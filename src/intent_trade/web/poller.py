@@ -22,6 +22,7 @@ log = logging.getLogger("intent_trade.poller")
 
 _state_lock = threading.Lock()
 _stop = threading.Event()
+_fetch_wakeup = threading.Event()
 _analysis_wakeup = threading.Event()
 _fetch_thread: Optional[threading.Thread] = None
 _analysis_thread: Optional[threading.Thread] = None
@@ -60,6 +61,18 @@ def status() -> dict[str, Any]:
 
     with _state_lock:
         return dict(_state)
+
+
+def wakeup_fetch() -> None:
+    """Wake the background fetch worker to run a pull cycle promptly."""
+
+    _fetch_wakeup.set()
+
+
+def wakeup_analysis() -> None:
+    """Wake the background analysis worker after new posts are archived."""
+
+    _analysis_wakeup.set()
 
 
 def _update(**kwargs: Any) -> None:
@@ -109,8 +122,17 @@ def _fetch_loop(pipe: Pipeline, interval: int, jitter: int) -> None:
     next_delay = 0.0
     error_streak = 0
     while not _stop.is_set():
-        if next_delay > 0 and _stop.wait(timeout=next_delay):
-            break
+        if next_delay > 0:
+            deadline = time.monotonic() + next_delay
+            while not _stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if _fetch_wakeup.wait(timeout=min(remaining, 0.5)):
+                    _fetch_wakeup.clear()
+                    break
+            if _stop.is_set():
+                break
 
         started_monotonic = time.monotonic()
         started_at = _utc_now_iso()
@@ -251,6 +273,7 @@ def start() -> None:
         return
 
     _stop.clear()
+    _fetch_wakeup.clear()
     _analysis_wakeup.clear()
     _update(
         enabled=enabled,
@@ -295,6 +318,7 @@ def stop(timeout: float = 5.0) -> None:
 
     global _fetch_thread, _analysis_thread
     _stop.set()
+    _fetch_wakeup.set()
     _analysis_wakeup.set()
     for thread in (_fetch_thread, _analysis_thread):
         if thread and thread.is_alive():

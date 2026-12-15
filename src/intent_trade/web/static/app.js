@@ -1,6 +1,7 @@
 /* Compatibility helpers for existing route smoke tests. The runtime is React. */
 const ROUTES = {
   dash: { path: "/overview" },
+  kols: { path: "/kols" },
   timeline: { path: "/timeline" },
   tools: { path: "/tools" },
 };
@@ -9,6 +10,7 @@ function resolveRoute(pathname, hash) {
   const path = String(pathname || "/").replace(/\/+$/, "") || "/";
   const h = String(hash || "").replace(/^#/, "").replace(/\/+$/, "") || "/";
   const hashPath = h.startsWith("/") ? h : `/${h}`;
+  if (path === "/kols" || path.startsWith("/kols/") || hashPath === "/kols" || hashPath.startsWith("/kols/")) return "kols";
   if (path === "/timeline" || path.startsWith("/timeline/") || hashPath === "/timeline" || hashPath.startsWith("/timeline/")) return "timeline";
   if (path === "/tools" || path.startsWith("/tools/") || hashPath === "/tools" || hashPath.startsWith("/tools/")) return "tools";
   if (path.startsWith("/symbol/") || hashPath.startsWith("/symbol/")) return "timeline";

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from intent_trade.config import load_settings
 from intent_trade.execution.timing import evaluate_signal
@@ -20,12 +22,13 @@ from intent_trade.models.domain import (
     Direction,
     EntryMode,
     IntentAction,
+    KOL,
     PositionState,
     SocialPost,
     TradingSignal,
 )
 from intent_trade.pipeline.runner import Pipeline
-from intent_trade.storage.db import Storage
+from intent_trade.storage.db import Storage, normalize_kol_username
 from intent_trade.web import poller as bg_poller
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -90,12 +93,115 @@ def _model_payload(model: Any, timezone_name: str) -> dict[str, Any]:
 
 
 def _refresh_signal_decisions(pipe: Pipeline, signals: list) -> list:
-    """Refresh waiting signals so the dashboard reflects the latest quote."""
-
+    """Refresh non-terminal waiting signals against the latest warm quotes."""
+    terminal_states = {"executed", "superseded", "expired", "rejected"}
+    changed = False
     for signal in signals:
-        if not signal.executed:
-            pipe.broker.evaluate_signal(signal)
-    return pipe.storage.list_signals()
+        if signal.executed or signal.state.value in terminal_states:
+            continue
+        pipe.broker.evaluate_signal(signal)
+        changed = True
+    return pipe.storage.list_signals() if changed else signals
+
+
+def _fetch_quotes_parallel(
+    pipe: Pipeline, symbols: list[str], timezone_name: str
+) -> dict[str, Any]:
+    """Fetch current quotes concurrently so overview loads fast on cold cache."""
+    if not symbols:
+        return {}
+    if len(symbols) == 1:
+        sym = symbols[0]
+        return {
+            sym: _model_payload(pipe.market.get_current_snapshot(sym), timezone_name)
+        }
+    quotes: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(symbols))) as pool:
+        futures = {
+            sym: pool.submit(pipe.market.get_current_snapshot, sym)
+            for sym in symbols
+        }
+        for sym, fut in futures.items():
+            try:
+                quotes[sym] = _model_payload(fut.result(), timezone_name)
+            except Exception as exc:  # noqa: BLE001
+                quotes[sym] = {
+                    "symbol": sym,
+                    "price": None,
+                    "source": "unavailable",
+                    "is_live": False,
+                    "stale": True,
+                    "error": str(exc),
+                }
+    return quotes
+
+
+def _enriched_kols(pipe: Pipeline) -> list[dict[str, Any]]:
+    """Build subscription roster joined with archived counts and paper stats."""
+    pipe.ensure_kols_seeded()
+    timezone_name = pipe.settings.app.timezone
+    kols = pipe.storage.list_kols(enabled_only=False)
+    activity = pipe.storage.kol_activity_summary()
+    stats_by_kol = {
+        row.kol_username.lstrip("@").lower(): row.as_dict()
+        for row in pipe.reporter.kol_stats()
+    }
+    out: list[dict[str, Any]] = []
+    for k in kols:
+        key = k.username.lstrip("@").lower()
+        act = activity.get(key) or {}
+        st = stats_by_kol.get(key) or {}
+        row = _model_payload(k, timezone_name)
+        row.update(
+            {
+                "posts_count": int(act.get("posts_count") or 0),
+                "signals_count": int(act.get("signals_count") or 0),
+                "active_signals_count": int(act.get("active_signals_count") or 0),
+                "notes_count": int(act.get("notes_count") or 0),
+                "pending_count": int(act.get("pending_count") or 0),
+                "latest_post_at": _display_payload(
+                    act.get("latest_post_at"), timezone_name
+                ),
+                "closed_trades": int(st.get("closed") or 0),
+                "open_trades": int(st.get("open") or 0),
+                "wins": int(st.get("wins") or 0),
+                "losses": int(st.get("losses") or 0),
+                "win_rate": float(st.get("win_rate") or 0.0),
+                "total_pnl_usd": float(st.get("total_pnl_usd") or 0.0),
+                "symbols": list(st.get("symbols") or []),
+                "profile_url": f"https://x.com/{k.username}",
+            }
+        )
+        out.append(row)
+    return out
+
+
+class KolCreatePayload(BaseModel):
+    username: str
+    display_name: str = ""
+    weight: float = Field(default=1.0, ge=0.1, le=5.0)
+    enabled: bool = True
+    notes: str = ""
+    tags: list[str] = Field(default_factory=list)
+    fetch_now: bool = True
+    analyze: bool = False
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class KolUpdatePayload(BaseModel):
+    display_name: Optional[str] = None
+    weight: Optional[float] = Field(default=None, ge=0.1, le=5.0)
+    enabled: Optional[bool] = None
+    notes: Optional[str] = None
+    tags: Optional[list[str]] = None
+
+
+class KolSyncPayload(BaseModel):
+    usernames: Optional[list[str]] = None
+    analyze: bool = False
+    max_analyze: int = Field(default=3, ge=0, le=50)
+    settle: bool = True
+    limit: Optional[int] = Field(default=None, ge=1, le=50)
 
 
 def _spa_index() -> FileResponse:
@@ -113,6 +219,13 @@ def index() -> FileResponse:
 @app.get("/overview/{rest:path}", response_class=HTMLResponse)
 def spa_overview(rest: str = "") -> FileResponse:
     """SPA shell for the overview / dashboard page."""
+    return _spa_index()
+
+
+@app.get("/kols", response_class=HTMLResponse)
+@app.get("/kols/{rest:path}", response_class=HTMLResponse)
+def spa_kols(rest: str = "") -> FileResponse:
+    """SPA shell for the KOL subscriptions page."""
     return _spa_index()
 
 
@@ -139,8 +252,17 @@ def spa_symbol(symbol: str) -> FileResponse:
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     s = load_settings()
+    active_kols: list[str] = [k.username for k in s.kols if k.enabled]
+    total_kols = len(active_kols)
+    pending_count = 0
     try:
-        feed_error = _pipe().feed_error
+        pipe = _pipe()
+        feed_error = pipe.feed_error
+        pipe.ensure_kols_seeded()
+        all_kols = pipe.storage.list_kols(enabled_only=False)
+        active_kols = [k.username for k in all_kols if k.enabled]
+        total_kols = len(all_kols)
+        pending_count = len(pipe.storage.pending_post_ids())
     except Exception as exc:
         feed_error = str(exc)
     poll = bg_poller.status()
@@ -172,53 +294,478 @@ def health() -> dict[str, Any]:
         "market_require_live_for_execution": s.market.require_live_for_execution,
         "feed_ready": not bool(feed_error),
         "feed_error": feed_error,
-        "kols": [k.username for k in s.kols if k.enabled],
+        "kols": active_kols,
+        "kol_total": total_kols,
+        "kol_enabled": len(active_kols),
+        "pending_analyses": pending_count,
         "db": str(s.db_path),
     }
 
 
 @app.get("/api/overview")
-def overview() -> dict[str, Any]:
+def overview(
+    kol: Optional[str] = Query(None, description="Optional KOL username filter"),
+    post_limit: int = Query(60, ge=10, le=200),
+) -> dict[str, Any]:
     pipe = _pipe()
     st = pipe.storage
     timezone_name = pipe.settings.app.timezone
-    posts = st.list_posts(limit=50)
-    signals = _refresh_signal_decisions(pipe, st.list_signals())
-    notes = st.list_notes(limit=50)
-    trades = st.list_trades()
-    kol_stats = [x.as_dict() for x in pipe.reporter.kol_stats()]
-    overall = pipe.reporter.overall()
-    signal_states: dict[str, int] = {}
-    for signal in signals:
-        signal_states[signal.state.value] = signal_states.get(signal.state.value, 0) + 1
+    clean_kol = kol.lstrip("@").strip() if kol else None
+    raw_signals = st.list_signals()
     symbols = sorted(
         {
             signal.symbol
-            for signal in signals
+            for signal in raw_signals
             if signal.symbol not in {"UNKNOWN", "N/A", ""}
         }
     )
-    quotes = {
-        symbol: _model_payload(
-            pipe.market.get_current_snapshot(symbol), timezone_name
-        )
-        for symbol in symbols
-    }
-    return {
-        "counts": {
-            **st.counts(),
+    # Warm quotes concurrently before evaluating any waiting signals.
+    quotes = _fetch_quotes_parallel(pipe, symbols, timezone_name)
+    all_signals = _refresh_signal_decisions(pipe, raw_signals)
+    signals = (
+        [
+            s
+            for s in all_signals
+            if s.kol_username.lstrip("@").lower() == clean_kol.lower()
+        ]
+        if clean_kol
+        else all_signals
+    )
+    recent_posts = st.list_posts(username=clean_kol, limit=post_limit)
+    # Ensure every visible signal's original tweet is included in PostReviewWorkspace.
+    signal_post_ids = [s.post_id for s in signals[:80] if s.post_id]
+    linked_posts_map = st.get_posts_by_ids(signal_post_ids)
+    posts_by_id = {p.id: p for p in recent_posts}
+    for pid, post in linked_posts_map.items():
+        if pid not in posts_by_id:
+            posts_by_id[pid] = post
+    posts = sorted(posts_by_id.values(), key=lambda p: p.created_at, reverse=True)
+
+    notes = st.list_notes(limit=max(120, post_limit * 2), timezone_name=timezone_name, kol=clean_kol)
+    trades = st.list_trades(kol=clean_kol)
+    kol_stats = [x.as_dict() for x in pipe.reporter.kol_stats(kol=clean_kol)]
+    overall = pipe.reporter.overall()
+    kol_roster = _enriched_kols(pipe)
+    pending_ids = st.pending_post_ids(kol=clean_kol)
+    signal_states: dict[str, int] = {}
+    for signal in signals:
+        signal_states[signal.state.value] = signal_states.get(signal.state.value, 0) + 1
+    base_counts = st.counts()
+    if clean_kol:
+        act = st.kol_activity_summary().get(clean_kol.lower()) or {}
+        counts_payload = {
+            "posts": int(act.get("posts_count") or len(posts)),
+            "signals": int(act.get("signals_count") or len(signals)),
+            "notes": int(act.get("notes_count") or len(notes)),
+            "trades": len(trades),
             "open_trades": sum(1 for t in trades if t.status.value == "open"),
+            "pending_posts": len(pending_ids),
             "signal_states": signal_states,
             "waiting_signals": signal_states.get("waiting_entry", 0),
             "ready_signals": signal_states.get("ready", 0),
-        },
-        "posts": [_model_payload(p, timezone_name) for p in posts[:30]],
-        "signals": [_model_payload(s, timezone_name) for s in signals[:40]],
-        "notes": [_model_payload(n, timezone_name) for n in notes[:40]],
-        "trades": [_model_payload(t, timezone_name) for t in trades[:40]],
+        }
+    else:
+        counts_payload = {
+            **base_counts,
+            "open_trades": sum(1 for t in trades if t.status.value == "open"),
+            "pending_posts": len(pending_ids),
+            "signal_states": signal_states,
+            "waiting_signals": signal_states.get("waiting_entry", 0),
+            "ready_signals": signal_states.get("ready", 0),
+        }
+    return {
+        "counts": counts_payload,
+        "posts": [_model_payload(p, timezone_name) for p in posts],
+        "signals": [_model_payload(s, timezone_name) for s in signals[:80]],
+        "notes": [_model_payload(n, timezone_name) for n in notes[:120]],
+        "trades": [_model_payload(t, timezone_name) for t in trades[:60]],
         "kol_stats": kol_stats,
         "overall": overall,
         "quotes": quotes,
+        "kols": kol_roster,
+        "pending_post_ids": pending_ids[:200],
+        "active_filter_kol": clean_kol,
+    }
+
+
+@app.get("/api/kols")
+def api_list_kols() -> dict[str, Any]:
+    """List all custom/seeded KOL subscriptions with live stats."""
+    pipe = _pipe()
+    items = _enriched_kols(pipe)
+    return {
+        "kols": items,
+        "total": len(items),
+        "enabled": sum(1 for item in items if item.get("enabled")),
+        "source": pipe.settings.twitter.source,
+        "feed_ready": not bool(pipe.feed_error),
+        "feed_error": pipe.feed_error,
+    }
+
+
+@app.post("/api/kols")
+def api_create_kol(payload: KolCreatePayload) -> dict[str, Any]:
+    """Subscribe a Twitter/X KOL and optionally fetch their latest posts immediately."""
+    pipe = _pipe()
+    pipe.ensure_kols_seeded()
+    try:
+        handle = normalize_kol_username(payload.username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clean_tags = [str(t).strip() for t in (payload.tags or []) if str(t).strip()][:8]
+    existing = pipe.storage.get_kol(handle)
+    kol = pipe.storage.upsert_kol(
+        KOL(
+            username=handle,
+            display_name=payload.display_name.strip(),
+            weight=payload.weight,
+            enabled=payload.enabled,
+            notes=payload.notes.strip(),
+            tags=clean_tags,
+        )
+    )
+
+    fetch_result: Optional[dict[str, Any]] = None
+    if payload.fetch_now:
+        fetch_result = _run_single_kol_fetch(
+            pipe,
+            kol.username,
+            limit=payload.limit,
+            analyze=payload.analyze,
+            max_analyze=3 if payload.analyze else 0,
+        )
+        if fetch_result.get("new_posts"):
+            bg_poller.wakeup_analysis()
+    elif kol.enabled:
+        bg_poller.wakeup_fetch()
+
+    roster = _enriched_kols(pipe)
+    created_row = next(
+        (item for item in roster if item["username"].lower() == kol.username.lower()),
+        _model_payload(kol, pipe.settings.app.timezone),
+    )
+    return {
+        "ok": True,
+        "created": existing is None,
+        "kol": created_row,
+        "fetch": fetch_result,
+    }
+
+
+@app.patch("/api/kols/{username}")
+def api_update_kol(username: str, payload: KolUpdatePayload) -> dict[str, Any]:
+    """Update subscription settings (enabled, display_name, weight, notes, tags)."""
+    pipe = _pipe()
+    pipe.ensure_kols_seeded()
+    updated = pipe.storage.update_kol(
+        username,
+        display_name=payload.display_name,
+        weight=payload.weight,
+        enabled=payload.enabled,
+        notes=payload.notes,
+        tags=payload.tags,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"未找到订阅的 KOL: @{username.lstrip('@')}")
+    if payload.enabled is True:
+        bg_poller.wakeup_fetch()
+    roster = _enriched_kols(pipe)
+    row = next(
+        (item for item in roster if item["username"].lower() == updated.username.lower()),
+        _model_payload(updated, pipe.settings.app.timezone),
+    )
+    return {"ok": True, "kol": row}
+
+
+@app.delete("/api/kols/{username}")
+def api_delete_kol(username: str) -> dict[str, Any]:
+    """Unsubscribe a KOL (historical archived posts and signals are preserved)."""
+    pipe = _pipe()
+    pipe.ensure_kols_seeded()
+    deleted = pipe.storage.delete_kol(username)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"未找到订阅的 KOL: @{username.lstrip('@')}")
+    return {"ok": True, "username": username.lstrip("@")}
+
+
+def _run_single_kol_fetch(
+    pipe: Pipeline,
+    username: str,
+    *,
+    limit: int = 20,
+    analyze: bool = False,
+    max_analyze: int = 3,
+) -> dict[str, Any]:
+    """Pull posts for one KOL and optionally analyze pending posts without 500 on AI failure."""
+    timezone_name = pipe.settings.app.timezone
+    handle = username.lstrip("@").strip()
+    try:
+        res = pipe.ingest_kol(handle, limit=limit)
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "username": handle,
+            "fetched": 0,
+            "new_posts": 0,
+            "analyzed": 0,
+            "structured_signals": 0,
+            "notes": 0,
+            "feed_error": str(exc),
+            "analysis_errors": [],
+            "analyses": [],
+            "posts": [],
+            "pending_analyses": len(pipe.storage.pending_post_ids(kol=handle)),
+        }
+
+    new_posts = res["new_posts"]
+    posts = res["posts"]
+    analyses_out: list[dict[str, Any]] = []
+    analysis_errors: list[dict[str, str]] = []
+    signals_total = 0
+    notes_total = 0
+
+    if analyze and max_analyze > 0:
+        pending = pipe.pending_posts(limit=max(50, max_analyze), kol=handle)[:max_analyze]
+        for p in pending:
+            try:
+                a = pipe.analyze_post(p)
+                pipe.storage.save_analysis(
+                    p.id, p.author_username, _model_payload(a, timezone_name)
+                )
+                sigs, notes = pipe.persist_analyses([a])
+                pipe.execute_pending_signals()
+                signals_total += len(sigs)
+                notes_total += len(notes)
+                persisted = [s for s in pipe.storage.list_signals() if s.post_id == p.id]
+                analyses_out.append(
+                    {
+                        "post_id": p.id,
+                        "text": p.text[:120],
+                        "signal_type": a.signal_type.value,
+                        "direction": a.direction.value,
+                        "symbols": a.canonical_symbols,
+                        "entry": a.entry_price,
+                        "sl": a.stop_loss,
+                        "tp": a.take_profit,
+                        "action": a.action.value,
+                        "position_state": a.position_state.value,
+                        "entry_mode": a.entry_mode.value,
+                        "confidence": a.confidence,
+                        "summary": a.summary,
+                        "persisted_signals": len(sigs),
+                        "persisted_notes": len(notes),
+                        "signals": [_model_payload(s, timezone_name) for s in persisted],
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                analysis_errors.append({"post_id": p.id, "error": str(exc)})
+                # Stop after first upstream auth/rate error so we don't spam failures
+                break
+
+    if new_posts:
+        bg_poller.wakeup_analysis()
+
+    return {
+        "ok": True,
+        "username": handle,
+        "fetched": res["fetched"],
+        "new_posts": len(new_posts),
+        "analyzed": len(analyses_out),
+        "structured_signals": signals_total,
+        "notes": notes_total,
+        "feed_error": "",
+        "analysis_errors": analysis_errors,
+        "analyses": analyses_out,
+        "posts": [_model_payload(p, timezone_name) for p in posts],
+        "pending_analyses": len(pipe.storage.pending_post_ids(kol=handle)),
+    }
+
+
+@app.post("/api/kols/{username}/fetch")
+def api_fetch_kol(
+    username: str,
+    limit: int = Query(20, ge=1, le=50),
+    analyze: bool = Query(False),
+    max_analyze: int = Query(3, ge=0, le=20),
+) -> dict[str, Any]:
+    """Pull latest tweets for a specific KOL (and optionally analyze)."""
+    pipe = _pipe()
+    pipe.ensure_kols_seeded()
+    try:
+        handle = normalize_kol_username(username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result = _run_single_kol_fetch(
+        pipe,
+        handle,
+        limit=limit,
+        analyze=analyze,
+        max_analyze=max_analyze,
+    )
+    if not result["ok"] and result["feed_error"]:
+        raise HTTPException(status_code=503, detail=result["feed_error"])
+    roster = _enriched_kols(pipe)
+    row = next((item for item in roster if item["username"].lower() == handle.lower()), None)
+    result["kol"] = row
+    return result
+
+
+@app.post("/api/kols/sync")
+def api_sync_kols(payload: Optional[KolSyncPayload] = None) -> dict[str, Any]:
+    """Pull latest tweets across all enabled KOLs (or a specified subset)."""
+    body = payload or KolSyncPayload()
+    pipe = _pipe()
+    pipe.ensure_kols_seeded()
+    targets = (
+        [u.lstrip("@").strip() for u in body.usernames if str(u).strip()]
+        if body.usernames
+        else pipe.active_kol_usernames()
+    )
+    if not targets:
+        return {
+            "ok": True,
+            "targets": [],
+            "results": [],
+            "total_fetched": 0,
+            "total_new_posts": 0,
+            "analyzed": 0,
+            "structured_signals": 0,
+            "notes": 0,
+            "new_trades": 0,
+            "settled_trades": 0,
+            "feed_error": "",
+            "analysis_error": "",
+            "pending_analyses": len(pipe.storage.pending_post_ids()),
+        }
+
+    limit = body.limit or pipe.settings.twitter.max_posts_per_kol
+    per_kol: list[dict[str, Any]] = []
+    total_fetched = 0
+    total_new = 0
+    feed_errors: list[str] = []
+
+    for handle in targets:
+        res = _run_single_kol_fetch(
+            pipe, handle, limit=limit, analyze=False, max_analyze=0
+        )
+        per_kol.append(
+            {
+                "username": handle,
+                "ok": res["ok"],
+                "fetched": res["fetched"],
+                "new_posts": res["new_posts"],
+                "feed_error": res["feed_error"],
+            }
+        )
+        total_fetched += int(res["fetched"])
+        total_new += int(res["new_posts"])
+        if res["feed_error"]:
+            feed_errors.append(f"@{handle}: {res['feed_error']}")
+
+    analyzed = 0
+    structured_signals = 0
+    notes_count = 0
+    new_trades = 0
+    settled_trades = 0
+    analysis_error = ""
+
+    if body.analyze and body.max_analyze > 0:
+        try:
+            analyses, sigs, notes = pipe.analyze_new_posts(
+                max_analyze=body.max_analyze
+            )
+            analyzed = len(analyses)
+            structured_signals = len(sigs)
+            notes_count = len(notes)
+        except Exception as exc:  # noqa: BLE001
+            analysis_error = str(exc)
+
+    trades = pipe.execute_pending_signals()
+    new_trades = len([t for t in trades if t])
+    if body.settle:
+        settled = pipe.broker.settle_open_trades(
+            path_resolution=pipe.settings.backtest.path_resolution
+        )
+        settled_trades = len(settled)
+
+    if total_new > 0:
+        bg_poller.wakeup_analysis()
+
+    return {
+        "ok": len(feed_errors) < len(targets),
+        "targets": targets,
+        "results": per_kol,
+        "total_fetched": total_fetched,
+        "total_new_posts": total_new,
+        "analyzed": analyzed,
+        "structured_signals": structured_signals,
+        "notes": notes_count,
+        "new_trades": new_trades,
+        "settled_trades": settled_trades,
+        "feed_error": "; ".join(feed_errors),
+        "analysis_error": analysis_error,
+        "pending_analyses": len(pipe.storage.pending_post_ids()),
+    }
+
+
+@app.post("/api/posts/{post_id}/analyze")
+def api_analyze_post(
+    post_id: str,
+    force: bool = Query(False, description="Re-analyze if no executed trade exists"),
+) -> dict[str, Any]:
+    """Analyze (or safely re-analyze) one archived post on demand."""
+    pipe = _pipe()
+    timezone_name = pipe.settings.app.timezone
+    post = pipe.storage.get_post(post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail=f"未找到推文 {post_id}")
+
+    if force:
+        cleared = pipe.storage.clear_unexecuted_post_outputs(post_id)
+        if not cleared:
+            raise HTTPException(
+                status_code=409,
+                detail="该推文已产生模拟成交记录，为保障成交账本一致性不允许覆盖重析",
+            )
+    else:
+        existing_sigs = [s for s in pipe.storage.list_signals() if s.post_id == post_id]
+        existing_notes = [
+            n for n in pipe.storage.list_notes(limit=2000) if n.post_id == post_id
+        ]
+        if existing_sigs or existing_notes:
+            return {
+                "ok": True,
+                "post_id": post_id,
+                "already_analyzed": True,
+                "signals": [_model_payload(s, timezone_name) for s in existing_sigs],
+                "notes": [_model_payload(n, timezone_name) for n in existing_notes],
+                "trades": [],
+            }
+
+    try:
+        analysis = pipe.analyze_post(post)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "post_id": post_id,
+            "error": str(exc),
+        }
+
+    pipe.storage.save_analysis(
+        post.id, post.author_username, _model_payload(analysis, timezone_name)
+    )
+    sigs, notes = pipe.persist_analyses([analysis])
+    trades = pipe.execute_pending_signals()
+    persisted = [s for s in pipe.storage.list_signals() if s.post_id == post.id]
+    return {
+        "ok": True,
+        "post_id": post_id,
+        "already_analyzed": False,
+        "analysis": _model_payload(analysis, timezone_name),
+        "signals": [_model_payload(s, timezone_name) for s in persisted or sigs],
+        "notes": [_model_payload(n, timezone_name) for n in notes],
+        "trades": [_model_payload(t, timezone_name) for t in trades if t],
     }
 
 
@@ -516,64 +1063,23 @@ def api_fetch(
 ) -> dict[str, Any]:
     """Pull latest posts for one KOL; optionally LLM-analyze new ones."""
     pipe = _pipe()
-    if pipe.feed_error:
-        raise HTTPException(status_code=503, detail=pipe.feed_error)
-    try:
-        posts = pipe.feed.fetch_user_posts(username.lstrip("@"), limit=limit)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    new_ids: list[str] = []
-    stored_posts = []
-    timezone_name = pipe.settings.app.timezone
-    for p in posts:
-        inserted = pipe.storage.insert_post(p)
-        stored_posts.append(p)
-        if inserted:
-            new_ids.append(p.id)
-
-    analyses_out: list[dict[str, Any]] = []
-    if analyze:
-        # analyze only newly inserted posts; if none new, still allow re-display
-        pending = [p for p in stored_posts if p.id in new_ids] if new_ids else []
-        for p in pending:
-            # skip if already has signal/note
-            if any(s.post_id == p.id for s in pipe.storage.list_signals()):
-                continue
-            if any(n.post_id == p.id for n in pipe.storage.list_notes(limit=500)):
-                continue
-            a = pipe.analyze_post(p)
-            pipe.storage.save_analysis(
-                p.id, p.author_username, _model_payload(a, timezone_name)
-            )
-            sigs, notes = pipe.persist_analyses([a])
-            pipe.execute_pending_signals()
-            persisted = [s for s in pipe.storage.list_signals() if s.post_id == p.id]
-            analyses_out.append(
-                {
-                    "post_id": p.id,
-                    "text": p.text[:120],
-                    "signal_type": a.signal_type.value,
-                    "direction": a.direction.value,
-                    "symbols": a.canonical_symbols,
-                    "entry": a.entry_price,
-                    "sl": a.stop_loss,
-                    "tp": a.take_profit,
-                    "action": a.action.value,
-                    "position_state": a.position_state.value,
-                    "entry_mode": a.entry_mode.value,
-                    "confidence": a.confidence,
-                    "summary": a.summary,
-                    "persisted_signals": len(sigs),
-                    "persisted_notes": len(notes),
-                    "signals": [_model_payload(s, timezone_name) for s in persisted],
-                }
-            )
-
+    result = _run_single_kol_fetch(
+        pipe,
+        username.lstrip("@"),
+        limit=limit,
+        analyze=analyze,
+        max_analyze=limit if analyze else 0,
+    )
+    if not result["ok"] and result["feed_error"]:
+        raise HTTPException(status_code=503, detail=result["feed_error"])
     return {
-        "fetched": len(posts),
-        "new_posts": len(new_ids),
-        "analyses": analyses_out,
-        "posts": [_model_payload(p, timezone_name) for p in posts],
+        "fetched": result["fetched"],
+        "new_posts": result["new_posts"],
+        "analyzed": result["analyzed"],
+        "analyses": result["analyses"],
+        "analysis_errors": result["analysis_errors"],
+        "pending_analyses": result["pending_analyses"],
+        "posts": result["posts"],
     }
 
 
@@ -585,20 +1091,56 @@ def api_run(
     vision: bool = Query(False),
 ) -> dict[str, Any]:
     pipe = _pipe()
-    summary = pipe.run(
-        settle=settle,
-        fetch=not skip_fetch,
-        vision=vision,
-        max_analyze=max_analyze if max_analyze > 0 else None,
-    )
-    return summary
+    posts_new = pipe.ingest() if not skip_fetch else []
+    analyses: list = []
+    signals: list = []
+    notes: list = []
+    analysis_error = ""
+    if max_analyze > 0:
+        try:
+            analyses, signals, notes = pipe.analyze_new_posts(
+                vision=vision,
+                max_analyze=max_analyze,
+            )
+        except Exception as exc:  # noqa: BLE001
+            analysis_error = str(exc)
+    trades = pipe.execute_pending_signals()
+    settled: list = []
+    if settle:
+        settled = pipe.broker.settle_open_trades(
+            path_resolution=pipe.settings.backtest.path_resolution
+        )
+    if posts_new:
+        bg_poller.wakeup_analysis()
+    stats = {
+        "kol": [s.as_dict() for s in pipe.reporter.kol_stats()],
+        "overall": pipe.reporter.overall(),
+    }
+    signal_states: dict[str, int] = {}
+    for signal in pipe.storage.list_signals():
+        signal_states[signal.state.value] = signal_states.get(signal.state.value, 0) + 1
+    return {
+        "new_posts": len(posts_new),
+        "analyses": len(analyses),
+        "structured_signals": len(signals),
+        "notes": len(notes),
+        "new_trades": len([t for t in trades if t]),
+        "settled_trades": len(settled),
+        "signal_states": signal_states,
+        "waiting_signals": signal_states.get("waiting_entry", 0),
+        "ready_signals": signal_states.get("ready", 0),
+        "feed_error": pipe.feed_error,
+        "analysis_error": analysis_error,
+        "pending_analyses": len(pipe.storage.pending_post_ids()),
+        "stats": stats,
+    }
 
 
 @app.post("/api/analyze-text")
 def analyze_text(payload: dict[str, Any]) -> dict[str, Any]:
     text = str(payload.get("text") or "").strip()
     if not text:
-        return {"error": "text required"}
+        return {"error": "请输入待解析的文本"}
     pipe = _pipe()
     post = SocialPost(
         id="web_dryrun",
@@ -606,7 +1148,10 @@ def analyze_text(payload: dict[str, Any]) -> dict[str, Any]:
         text=text,
         created_at=datetime.utcnow(),
     )
-    a = pipe.analyzer.analyze(post)
+    try:
+        a = pipe.analyzer.analyze(post)
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"AI 解析失败：{exc}"}
     timezone_name = pipe.settings.app.timezone
     result = _model_payload(a, timezone_name)
     if a.canonical_symbols:

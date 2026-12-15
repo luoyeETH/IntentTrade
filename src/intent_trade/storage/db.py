@@ -19,6 +19,7 @@ from sqlalchemy import (
     Table,
     Text,
     create_engine,
+    delete,
     func,
     inspect,
     select,
@@ -32,6 +33,7 @@ from intent_trade.models.domain import (
     EntryMode,
     IntentAction,
     InstrumentNote,
+    KOL,
     PaperTrade,
     PositionState,
     SignalState,
@@ -150,6 +152,69 @@ analyses_t = Table(
     Column("payload_json", Text),
     Column("analyzed_at", DateTime),
 )
+
+kols_t = Table(
+    "kol_subscriptions",
+    metadata,
+    Column("username", String(128), primary_key=True),
+    Column("display_name", String(256), default=""),
+    Column("weight", Float, default=1.0),
+    Column("enabled", Boolean, default=True),
+    Column("notes", Text, default=""),
+    Column("tags_json", Text, default="[]"),
+    Column("created_at", DateTime),
+    Column("updated_at", DateTime),
+    Column("last_fetched_at", DateTime, nullable=True),
+    Column("last_fetch_status", String(32), default="idle"),
+    Column("last_fetch_error", Text, default=""),
+    Column("last_fetch_new_count", Integer, default=0),
+)
+
+app_meta_t = Table(
+    "app_meta",
+    metadata,
+    Column("key", String(64), primary_key=True),
+    Column("value", Text, default=""),
+)
+
+_TWITTER_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/([^/?#]+)",
+    re.IGNORECASE,
+)
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
+_RESERVED_X_PATHS = {
+    "home",
+    "explore",
+    "notifications",
+    "messages",
+    "search",
+    "settings",
+    "compose",
+    "i",
+    "intent",
+    "hashtag",
+    "share",
+}
+
+
+def normalize_kol_username(raw: str) -> str:
+    """Extract and validate a clean X/Twitter handle from @handle or profile URL."""
+    value = str(raw or "").strip()
+    if not value:
+        raise ValueError("请输入推特用户名（例如 @xtony1314 或 x.com/xtony1314）")
+    url_match = _TWITTER_URL_RE.match(value)
+    if url_match:
+        value = url_match.group(1)
+    value = value.lstrip("@").strip().strip("/")
+    if "/" in value:
+        value = value.split("/", 1)[0]
+    if "?" in value:
+        value = value.split("?", 1)[0]
+    if not value or value.lower() in _RESERVED_X_PATHS or not _HANDLE_RE.fullmatch(value):
+        raise ValueError(
+            "无效的推特用户名，请输入 1-32 位字母、数字或下划线（支持 @用户名 或 x.com 链接）"
+        )
+    return value
 
 
 def _j(obj: Any) -> str:
@@ -280,7 +345,8 @@ class Storage:
     ) -> list[SocialPost]:
         q = select(posts_t).order_by(posts_t.c.created_at.desc()).limit(limit)
         if username:
-            q = q.where(posts_t.c.author_username == username)
+            clean = username.lstrip("@").strip().lower()
+            q = q.where(func.lower(posts_t.c.author_username) == clean)
         with self.engine.begin() as conn:
             rows = conn.execute(q).mappings().all()
         return [
@@ -508,10 +574,14 @@ class Storage:
         symbol: Optional[str] = None,
         unexecuted_only: bool = False,
         limit: Optional[int] = None,
+        kol: Optional[str] = None,
     ) -> list[TradingSignal]:
         q = select(signals_t).order_by(signals_t.c.signal_time.desc())
         if symbol:
             q = q.where(signals_t.c.symbol == symbol)
+        if kol:
+            clean = kol.lstrip("@").strip().lower()
+            q = q.where(func.lower(signals_t.c.kol_username) == clean)
         if unexecuted_only:
             q = q.where(
                 signals_t.c.executed.is_(False),
@@ -590,10 +660,14 @@ class Storage:
         symbol: Optional[str] = None,
         limit: int = 200,
         timezone_name: str = "Asia/Shanghai",
+        kol: Optional[str] = None,
     ) -> list[InstrumentNote]:
         q = select(notes_t).order_by(notes_t.c.note_time.desc()).limit(limit)
         if symbol:
             q = q.where(notes_t.c.symbol == symbol)
+        if kol:
+            clean = kol.lstrip("@").strip().lower()
+            q = q.where(func.lower(notes_t.c.kol_username) == clean)
         with self.engine.begin() as conn:
             rows = conn.execute(q).mappings().all()
         return [
@@ -664,7 +738,8 @@ class Storage:
     ) -> list[PaperTrade]:
         q = select(trades_t).order_by(trades_t.c.entry_time.desc())
         if kol:
-            q = q.where(trades_t.c.kol_username == kol)
+            clean = kol.lstrip("@").strip().lower()
+            q = q.where(func.lower(trades_t.c.kol_username) == clean)
         if status:
             q = q.where(trades_t.c.status == status.value)
         if symbol:
@@ -714,3 +789,345 @@ class Storage:
                 for n in notes
             ],
         }
+
+    # --- App metadata & KOL subscription persistence ---
+
+    def _get_meta(self, key: str) -> Optional[str]:
+        with self.engine.begin() as conn:
+            return conn.scalar(select(app_meta_t.c.value).where(app_meta_t.c.key == key))
+
+    def _set_meta(self, key: str, value: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                sqlite_insert(app_meta_t)
+                .values(key=key, value=value)
+                .on_conflict_do_update(
+                    index_elements=[app_meta_t.c.key],
+                    set_={"value": value},
+                )
+            )
+
+    @staticmethod
+    def _row_to_kol(r: Any) -> KOL:
+        return KOL(
+            username=r["username"],
+            display_name=r["display_name"] or "",
+            weight=float(r["weight"] if r["weight"] is not None else 1.0),
+            enabled=bool(r["enabled"]),
+            notes=r["notes"] or "",
+            tags=_uj(r["tags_json"], []),
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+            last_fetched_at=r["last_fetched_at"],
+            last_fetch_status=r["last_fetch_status"] or "idle",
+            last_fetch_error=r["last_fetch_error"] or "",
+            last_fetch_new_count=int(r["last_fetch_new_count"] or 0),
+        )
+
+    def kols_seeded(self) -> bool:
+        return self._get_meta("kols_seeded") == "1"
+
+    def count_kols(self) -> int:
+        with self.engine.begin() as conn:
+            return int(conn.scalar(select(func.count()).select_from(kols_t)) or 0)
+
+    def seed_kols_once(self, kols: list[KOL]) -> int:
+        """Seed initial subscriptions from config once if never initialized."""
+        if self.kols_seeded():
+            return 0
+        if self.count_kols() > 0:
+            self._set_meta("kols_seeded", "1")
+            return 0
+        now = datetime.utcnow()
+        inserted = 0
+        seen: set[str] = set()
+        with self.engine.begin() as conn:
+            for item in kols:
+                try:
+                    handle = normalize_kol_username(item.username)
+                except ValueError:
+                    continue
+                if handle.lower() in seen:
+                    continue
+                seen.add(handle.lower())
+                conn.execute(
+                    sqlite_insert(kols_t)
+                    .values(
+                        username=handle,
+                        display_name=item.display_name or "",
+                        weight=float(item.weight if item.weight is not None else 1.0),
+                        enabled=bool(item.enabled),
+                        notes=item.notes or "",
+                        tags_json=_j(item.tags or []),
+                        created_at=now,
+                        updated_at=now,
+                        last_fetched_at=item.last_fetched_at,
+                        last_fetch_status=item.last_fetch_status or "idle",
+                        last_fetch_error=item.last_fetch_error or "",
+                        last_fetch_new_count=int(item.last_fetch_new_count or 0),
+                    )
+                    .on_conflict_do_nothing(index_elements=[kols_t.c.username])
+                )
+                inserted += 1
+        self._set_meta("kols_seeded", "1")
+        return inserted
+
+    def list_kols(self, enabled_only: bool = False) -> list[KOL]:
+        q = select(kols_t).order_by(
+            kols_t.c.enabled.desc(),
+            kols_t.c.created_at.asc(),
+            kols_t.c.username.asc(),
+        )
+        if enabled_only:
+            q = q.where(kols_t.c.enabled.is_(True))
+        with self.engine.begin() as conn:
+            rows = conn.execute(q).mappings().all()
+        return [self._row_to_kol(r) for r in rows]
+
+    def get_kol(self, username: str) -> Optional[KOL]:
+        clean = str(username or "").strip().lstrip("@").lower()
+        if not clean:
+            return None
+        with self.engine.begin() as conn:
+            r = (
+                conn.execute(
+                    select(kols_t).where(func.lower(kols_t.c.username) == clean)
+                )
+                .mappings()
+                .first()
+            )
+        return self._row_to_kol(r) if r else None
+
+    def upsert_kol(self, kol: KOL) -> KOL:
+        handle = normalize_kol_username(kol.username)
+        now = datetime.utcnow()
+        existing = self.get_kol(handle)
+        if existing is not None:
+            with self.engine.begin() as conn:
+                conn.execute(
+                    update(kols_t)
+                    .where(kols_t.c.username == existing.username)
+                    .values(
+                        display_name=kol.display_name
+                        if kol.display_name != ""
+                        else existing.display_name,
+                        weight=float(kol.weight),
+                        enabled=bool(kol.enabled),
+                        notes=kol.notes,
+                        tags_json=_j(kol.tags or []),
+                        updated_at=now,
+                    )
+                )
+            self._set_meta("kols_seeded", "1")
+            return self.get_kol(existing.username) or existing
+
+        with self.engine.begin() as conn:
+            conn.execute(
+                kols_t.insert().values(
+                    username=handle,
+                    display_name=kol.display_name or "",
+                    weight=float(kol.weight),
+                    enabled=bool(kol.enabled),
+                    notes=kol.notes or "",
+                    tags_json=_j(kol.tags or []),
+                    created_at=now,
+                    updated_at=now,
+                    last_fetched_at=kol.last_fetched_at,
+                    last_fetch_status=kol.last_fetch_status or "idle",
+                    last_fetch_error=kol.last_fetch_error or "",
+                    last_fetch_new_count=int(kol.last_fetch_new_count or 0),
+                )
+            )
+        self._set_meta("kols_seeded", "1")
+        return self.get_kol(handle) or kol
+
+    def update_kol(
+        self,
+        username: str,
+        *,
+        display_name: Optional[str] = None,
+        weight: Optional[float] = None,
+        enabled: Optional[bool] = None,
+        notes: Optional[str] = None,
+        tags: Optional[list[str]] = None,
+    ) -> Optional[KOL]:
+        existing = self.get_kol(username)
+        if existing is None:
+            return None
+        values: dict[str, Any] = {"updated_at": datetime.utcnow()}
+        if display_name is not None:
+            values["display_name"] = display_name.strip()
+        if weight is not None:
+            values["weight"] = float(weight)
+        if enabled is not None:
+            values["enabled"] = bool(enabled)
+        if notes is not None:
+            values["notes"] = notes.strip()
+        if tags is not None:
+            values["tags_json"] = _j([str(t).strip() for t in tags if str(t).strip()])
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(kols_t)
+                .where(kols_t.c.username == existing.username)
+                .values(**values)
+            )
+        return self.get_kol(existing.username)
+
+    def record_kol_fetch(
+        self,
+        username: str,
+        *,
+        status: str,
+        new_count: int = 0,
+        error: str = "",
+        display_name: str = "",
+    ) -> None:
+        existing = self.get_kol(username)
+        if existing is None:
+            return
+        values: dict[str, Any] = {
+            "last_fetched_at": datetime.utcnow(),
+            "last_fetch_status": status,
+            "last_fetch_error": (error or "")[:500],
+            "last_fetch_new_count": int(new_count),
+            "updated_at": datetime.utcnow(),
+        }
+        if display_name and not existing.display_name:
+            values["display_name"] = display_name.strip()
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(kols_t)
+                .where(kols_t.c.username == existing.username)
+                .values(**values)
+            )
+
+    def delete_kol(self, username: str) -> bool:
+        existing = self.get_kol(username)
+        if existing is None:
+            return False
+        with self.engine.begin() as conn:
+            res = conn.execute(
+                delete(kols_t).where(kols_t.c.username == existing.username)
+            )
+        self._set_meta("kols_seeded", "1")
+        return res.rowcount > 0
+
+    def pending_post_ids(self, kol: Optional[str] = None) -> list[str]:
+        """Return IDs of posts that do not yet have any signal or note."""
+        with self.engine.begin() as conn:
+            sig_ids = set(conn.scalars(select(signals_t.c.post_id).distinct()))
+            note_ids = set(conn.scalars(select(notes_t.c.post_id).distinct()))
+            done_ids = sig_ids | note_ids
+            q = select(posts_t.c.id).order_by(posts_t.c.created_at.asc())
+            if kol:
+                clean = kol.lstrip("@").strip().lower()
+                q = q.where(func.lower(posts_t.c.author_username) == clean)
+            all_ids = list(conn.scalars(q))
+        return [pid for pid in all_ids if pid not in done_ids]
+
+    def kol_activity_summary(self) -> dict[str, dict[str, Any]]:
+        """Aggregate archived post/signal/note/pending counts per KOL (lowercase key)."""
+        out: dict[str, dict[str, Any]] = {}
+
+        def _entry(key: str) -> dict[str, Any]:
+            k = key.lstrip("@").lower()
+            if k not in out:
+                out[k] = {
+                    "posts_count": 0,
+                    "signals_count": 0,
+                    "active_signals_count": 0,
+                    "notes_count": 0,
+                    "pending_count": 0,
+                    "latest_post_at": None,
+                }
+            return out[k]
+
+        active_states = {
+            SignalState.WAITING_ENTRY.value,
+            SignalState.READY.value,
+            SignalState.WAITING_MARKET_DATA.value,
+            SignalState.WAITING_RISK_LIMIT.value,
+        }
+        with self.engine.begin() as conn:
+            post_rows = conn.execute(
+                select(
+                    func.lower(posts_t.c.author_username).label("kol"),
+                    func.count(posts_t.c.id).label("cnt"),
+                    func.max(posts_t.c.created_at).label("latest"),
+                ).group_by(func.lower(posts_t.c.author_username))
+            ).mappings()
+            for r in post_rows:
+                if not r["kol"]:
+                    continue
+                e = _entry(r["kol"])
+                e["posts_count"] = int(r["cnt"] or 0)
+                e["latest_post_at"] = r["latest"]
+
+            sig_rows = conn.execute(
+                select(
+                    func.lower(signals_t.c.kol_username).label("kol"),
+                    signals_t.c.state.label("state"),
+                    func.count(signals_t.c.id).label("cnt"),
+                ).group_by(func.lower(signals_t.c.kol_username), signals_t.c.state)
+            ).mappings()
+            for r in sig_rows:
+                if not r["kol"]:
+                    continue
+                e = _entry(r["kol"])
+                c = int(r["cnt"] or 0)
+                e["signals_count"] += c
+                if r["state"] in active_states:
+                    e["active_signals_count"] += c
+
+            note_rows = conn.execute(
+                select(
+                    func.lower(notes_t.c.kol_username).label("kol"),
+                    func.count(notes_t.c.id).label("cnt"),
+                ).group_by(func.lower(notes_t.c.kol_username))
+            ).mappings()
+            for r in note_rows:
+                if not r["kol"]:
+                    continue
+                e = _entry(r["kol"])
+                e["notes_count"] = int(r["cnt"] or 0)
+
+            done_ids = set(conn.scalars(select(signals_t.c.post_id).distinct()))
+            done_ids.update(conn.scalars(select(notes_t.c.post_id).distinct()))
+            post_id_rows = conn.execute(
+                select(posts_t.c.id, func.lower(posts_t.c.author_username))
+            ).all()
+            for pid, kol in post_id_rows:
+                if kol and pid not in done_ids:
+                    _entry(kol)["pending_count"] += 1
+        return out
+
+    def clear_unexecuted_post_outputs(self, post_id: str) -> bool:
+        """Delete notes & non-executed signals for a post before re-analysis.
+
+        Returns False if the post already produced an executed signal or paper
+        trade so historical execution records remain immutable.
+        """
+        with self.engine.begin() as conn:
+            existing_signals = (
+                conn.execute(
+                    select(signals_t.c.id, signals_t.c.executed).where(
+                        signals_t.c.post_id == post_id
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            if any(row["executed"] for row in existing_signals):
+                return False
+            sig_ids = [row["id"] for row in existing_signals]
+            if sig_ids:
+                linked_trade = conn.scalar(
+                    select(trades_t.c.id)
+                    .where(trades_t.c.signal_id.in_(sig_ids))
+                    .limit(1)
+                )
+                if linked_trade is not None:
+                    return False
+                conn.execute(delete(signals_t).where(signals_t.c.id.in_(sig_ids)))
+            conn.execute(delete(notes_t).where(notes_t.c.post_id == post_id))
+        return True
