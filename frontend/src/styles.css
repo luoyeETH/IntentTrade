@@ -366,6 +366,50 @@ a { color: inherit; }
 .ticker-sym { color: var(--faint); font-size: 0.68rem; }
 .ticker-pill strong { color: var(--text); font-weight: 600; font-size: 0.72rem; }
 
+/* Progressive background fetch & AI parsing strip */
+.live-progress-strip {
+  margin: -6px 0 14px;
+  padding: 8px 0 6px;
+}
+.live-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  font-size: 0.73rem;
+}
+.live-progress-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-soft);
+}
+.live-progress-label strong { color: var(--good); font-weight: 620; }
+.live-progress-meta { color: var(--faint); font-size: 0.68rem; }
+.live-progress-track {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+}
+.live-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--good);
+  transition: width 350ms ease;
+}
+.live-progress-fill.indeterminate {
+  position: absolute;
+  width: 34%;
+  animation: progress-slide 1.3s ease-in-out infinite;
+}
+@keyframes progress-slide {
+  0% { left: -34%; }
+  100% { left: 100%; }
+}
+
 /* ================= Executive KPI Strip ================= */
 
 .kpi-strip {

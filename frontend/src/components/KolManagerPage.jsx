@@ -95,6 +95,18 @@ export default function KolManagerPage({
 
   useEffect(() => { load(); }, [load, refreshVersion]);
 
+  const hasLiveWork = kols.some(
+    (item) => item.last_fetch_status === "fetching" || (item.pending_count || 0) > 0,
+  );
+  useEffect(() => {
+    if (!hasLiveWork) return undefined;
+    const timer = window.setInterval(() => {
+      load(true);
+      onRefreshHealth?.();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasLiveWork, load, onRefreshHealth]);
+
   const handleAdd = async (event) => {
     event.preventDefault();
     if (!newHandle.trim() || adding) return;
@@ -112,28 +124,23 @@ export default function KolManagerPage({
         tags,
         fetch_now: fetchOnAdd,
         analyze: false,
+        background: true,
       });
       const handle = res.kol?.username || parseHandlePreview(newHandle);
-      if (res.fetch?.feed_error) {
-        notify?.({
-          tone: "warning",
-          title: `已订阅 @${handle}`,
-          detail: `首次拉取未成功：${res.fetch.feed_error}`,
-        });
-      } else if (res.fetch) {
-        notify?.({
-          tone: "success",
-          title: `已订阅 @${handle}`,
-          detail: `拉取 ${res.fetch.fetched} 帖 · 新增 ${res.fetch.new_posts} 帖`,
-        });
-      } else {
-        notify?.({ tone: "success", title: `已订阅 @${handle}` });
-      }
+      notify?.({
+        tone: "success",
+        title: `已订阅 @${handle}`,
+        detail: fetchOnAdd ? "正在后台拉取推文并逐条 AI 解析" : undefined,
+      });
       setNewHandle("");
       setNewName("");
       setNewTags("");
-      await load(true);
       onRefreshHealth?.();
+      if (handle && onSelectKol) {
+        onSelectKol(handle);
+      } else {
+        await load(true);
+      }
     } catch (err) {
       notify?.({ tone: "danger", title: "订阅失败", detail: err.message });
     } finally {
@@ -161,31 +168,21 @@ export default function KolManagerPage({
     }
   };
 
-  const handleFetchOne = async (kol, analyze = false) => {
+  const handleFetchOne = async (kol) => {
     if (fetchingUser) return;
     setFetchingUser(kol.username);
     try {
-      const res = await fetchKol(kol.username, { limit: 20, analyze, maxAnalyze: analyze ? 3 : 0 });
-      if (res.analysis_errors?.length) {
-        notify?.({
-          tone: "warning",
-          title: `@${kol.username} 拉取 ${res.fetched} 帖（+${res.new_posts}）`,
-          detail: `AI 解析暂不可用：${res.analysis_errors[0].error}`,
-        });
-      } else if (res.fetched === 0) {
-        notify?.({
-          tone: "warning",
-          title: `@${kol.username} 返回 0 条公开推文`,
-          detail: "数据源正常，但该账号当前时间线为空（可能已锁推、清空或改名）",
-        });
-      } else {
-        notify?.({
-          tone: "success",
-          title: `@${kol.username} 同步完成`,
-          detail: `拉取 ${res.fetched} 帖 · 新增 ${res.new_posts} 帖${res.analyzed ? ` · 解析 ${res.analyzed} 帖` : ""}`,
-        });
-      }
-      await load(true);
+      await fetchKol(kol.username, { limit: 20, analyze: false, background: true });
+      setKols((curr) =>
+        curr.map((item) =>
+          item.username === kol.username ? { ...item, last_fetch_status: "fetching" } : item,
+        ),
+      );
+      notify?.({
+        tone: "info",
+        title: `正在拉取 @${kol.username}`,
+        detail: "后台获取最新推文后将自动逐条解析",
+      });
       onRefreshHealth?.();
     } catch (err) {
       notify?.({ tone: "danger", title: `@${kol.username} 拉取失败`, detail: err.message });
@@ -446,11 +443,11 @@ export default function KolManagerPage({
               <tbody>
                 {kols.length ? kols.map((kol) => {
                   const isEditing = editingUser === kol.username;
-                  const isFetching = fetchingUser === kol.username;
+                  const isFetching = fetchingUser === kol.username || kol.last_fetch_status === "fetching";
                   const isDeleting = confirmDelete === kol.username;
                   const pnlClass = kol.total_pnl_usd > 0 ? "tone-good" : kol.total_pnl_usd < 0 ? "tone-bad" : "";
                   const syncTone =
-                    kol.last_fetch_status === "ok"
+                    kol.last_fetch_status === "ok" || kol.last_fetch_status === "fetching"
                       ? "success"
                       : kol.last_fetch_status === "empty"
                         ? "warning"
@@ -549,21 +546,29 @@ export default function KolManagerPage({
 
                         <td data-label="同步状态">
                           <div className="sync-status-cell" title={kol.last_fetch_error || ""}>
-                            <span className={classNames("status-dot", syncTone)} />
+                            {kol.last_fetch_status === "fetching" ? (
+                              <LoaderCircle size={12} className="spin tone-good" />
+                            ) : (
+                              <span className={classNames("status-dot", syncTone)} />
+                            )}
                             <span>
-                              {kol.last_fetch_status === "ok"
-                                ? "正常"
-                                : kol.last_fetch_status === "empty"
-                                  ? "时间线为空"
-                                  : kol.last_fetch_status === "error"
-                                    ? "异常"
-                                    : "待首次拉取"}
+                              {kol.last_fetch_status === "fetching"
+                                ? "拉取中"
+                                : kol.last_fetch_status === "ok"
+                                  ? "正常"
+                                  : kol.last_fetch_status === "empty"
+                                    ? "时间线为空"
+                                    : kol.last_fetch_status === "error"
+                                      ? "异常"
+                                      : "待首次拉取"}
                             </span>
                             {kol.last_fetch_status === "ok" && kol.last_fetch_new_count > 0 ? (
                               <em className="tone-good mono">+{kol.last_fetch_new_count}</em>
                             ) : null}
                           </div>
-                          {kol.last_fetch_status === "error" && kol.last_fetch_error ? (
+                          {kol.last_fetch_status === "fetching" ? (
+                            <small className="tone-good">后台获取推文中…</small>
+                          ) : kol.last_fetch_status === "error" && kol.last_fetch_error ? (
                             <small className="tone-bad">{kol.last_fetch_error.slice(0, 64)}</small>
                           ) : kol.last_fetch_status === "empty" ? (
                             <small className="tone-warn">0 条公开推文（可能已锁推/清空）</small>
@@ -577,12 +582,12 @@ export default function KolManagerPage({
                             <button
                               type="button"
                               className="mini-action"
-                              disabled={isFetching || Boolean(fetchingUser)}
-                              onClick={() => handleFetchOne(kol, false)}
-                              title="拉取该 KOL 最新推文"
+                              disabled={isFetching}
+                              onClick={() => handleFetchOne(kol)}
+                              title="后台拉取该 KOL 最新推文"
                             >
                               <RefreshCw size={12} className={isFetching ? "spin" : ""} />
-                              刷新
+                              {isFetching ? "拉取中" : "刷新"}
                             </button>
                             <button
                               type="button"

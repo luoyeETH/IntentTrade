@@ -236,3 +236,61 @@ def test_kol_web_api_lifecycle_and_resilient_fetch_when_ai_expired(monkeypatch, 
     assert r_del.status_code == 200
     assert pipe.storage.get_kol("new_trader") is None
     assert pipe.storage.get_post("t2") is not None
+
+
+def test_background_subscribe_returns_immediately_and_fetches_async(monkeypatch, tmp_path) -> None:
+    import threading
+    import time
+
+    release_fetch = threading.Event()
+    fetch_done = threading.Event()
+
+    class SlowFeed(SocialFeed):
+        def fetch_user_posts(self, username: str, limit: int = 50) -> list[SocialPost]:
+            release_fetch.wait(timeout=3.0)
+            fetch_done.set()
+            return [_make_post("bg-1", username, "SNDK 1400 long", "Async Trader")]
+
+    settings = Settings(
+        kols=[],
+        twitter=TwitterConfig(source="mock", max_posts_per_kol=10),
+        analysis=AnalysisConfig(mode="rule_based"),
+    )
+    settings.app.db_path = str(tmp_path / "bg-sub.db")
+    pipe = Pipeline(settings)
+    pipe.feed = SlowFeed()
+    pipe.feed_error = ""
+
+    woken = threading.Event()
+    monkeypatch.setattr(web_app, "_pipe", lambda: pipe)
+    monkeypatch.setattr(web_app, "load_settings", lambda *a, **k: settings)
+    monkeypatch.setattr(web_app.bg_poller, "start", lambda: None)
+    monkeypatch.setattr(web_app.bg_poller, "stop", lambda: None)
+    monkeypatch.setattr(web_app.bg_poller, "wakeup_analysis", lambda: woken.set())
+
+    client = TestClient(web_app.app)
+    t0 = time.monotonic()
+    resp = client.post(
+        "/api/kols",
+        json={"username": "@async_trader", "fetch_now": True, "background": True},
+    )
+    elapsed = time.monotonic() - t0
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["queued"] is True
+    assert body["kol"]["last_fetch_status"] == "fetching"
+    assert elapsed < 1.5  # returned immediately without waiting on SlowFeed
+
+    release_fetch.set()
+    assert fetch_done.wait(timeout=3.0)
+    assert woken.wait(timeout=3.0)
+    for _ in range(30):
+        kol = pipe.storage.get_kol("async_trader")
+        if kol and kol.last_fetch_status == "ok":
+            break
+        time.sleep(0.05)
+    kol = pipe.storage.get_kol("async_trader")
+    assert kol is not None and kol.last_fetch_status == "ok"
+    assert pipe.storage.get_post("bg-1") is not None
+

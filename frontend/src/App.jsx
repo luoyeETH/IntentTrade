@@ -384,6 +384,8 @@ function WatchlistRibbon({
 
         {kols.map((kol) => {
           const selected = activeKol && activeKol.toLowerCase() === kol.username.toLowerCase();
+          const isFetching = kol.last_fetch_status === "fetching";
+          const hasPending = (kol.pending_count || 0) > 0;
           return (
             <button
               type="button"
@@ -392,19 +394,28 @@ function WatchlistRibbon({
               onClick={() => onSelectKol(selected ? "" : kol.username)}
               title={`${kol.display_name || `@${kol.username}`} · ${kol.posts_count} 帖 · ${kol.signals_count} 信号`}
             >
-              <StatusDot
-                tone={
-                  !kol.enabled
-                    ? "neutral"
-                    : kol.last_fetch_status === "error"
-                      ? "danger"
-                      : kol.last_fetch_status === "empty"
-                        ? "warning"
-                        : "success"
-                }
-              />
+              {isFetching ? (
+                <LoaderCircle size={11} className="spin tone-good" />
+              ) : (
+                <StatusDot
+                  tone={
+                    !kol.enabled
+                      ? "neutral"
+                      : kol.last_fetch_status === "error"
+                        ? "danger"
+                        : kol.last_fetch_status === "empty"
+                          ? "warning"
+                          : "success"
+                  }
+                  pulse={hasPending}
+                />
+              )}
               <span className="kol-chip-name">{kol.display_name || `@${kol.username}`}</span>
-              {kol.closed_trades > 0 ? (
+              {isFetching ? (
+                <em className="mono tone-good">拉取中</em>
+              ) : hasPending ? (
+                <em className="mono tone-warn">析{kol.pending_count}</em>
+              ) : kol.closed_trades > 0 ? (
                 <em className={classNames("mono", kol.win_rate >= 0.5 ? "tone-good" : "tone-bad")}>
                   {Math.round(kol.win_rate * 100)}%
                 </em>
@@ -1007,6 +1018,8 @@ function PostReviewWorkspace({
   quotes = {},
   pendingIds = [],
   totalPosts = 0,
+  activeKol = "",
+  isFetching = false,
   selectedPostId = "",
   onClearSelectedPost,
   onAnalyzePost,
@@ -1019,6 +1032,12 @@ function PostReviewWorkspace({
   const [userChoseFilter, setUserChoseFilter] = useState(false);
   const [query, setQuery] = useState("");
   const feedRef = useRef(null);
+
+  useEffect(() => {
+    setUserChoseFilter(false);
+    setFilter("signal");
+    setQuery("");
+  }, [activeKol]);
 
   const signalByPost = useMemo(() => {
     const map = new Map();
@@ -1205,7 +1224,12 @@ function PostReviewWorkspace({
                 ) : null}
               </article>
             );
-          }) : <EmptyState>当前筛选下暂无原帖</EmptyState>}
+          }) : isFetching && !posts.length ? (
+            <div className="loading-line">
+              <LoaderCircle size={15} className="spin tone-good" />
+              正在拉取 {activeKol ? `@${activeKol}` : ""} 最新推文…
+            </div>
+          ) : <EmptyState>当前筛选下暂无原帖</EmptyState>}
         </div>
 
         <PostAnalysis
@@ -1364,6 +1388,28 @@ function DashboardPage({
   const counts = data?.counts || {};
   const quotes = data?.quotes || {};
   const kols = data?.kols || [];
+  const selectedKolObj = activeKol
+    ? kols.find((k) => k.username.toLowerCase() === activeKol.toLowerCase())
+    : null;
+  const fetchingKols = kols.filter((k) => k.last_fetch_status === "fetching");
+  const isSelectedFetching = activeKol
+    ? selectedKolObj?.last_fetch_status === "fetching"
+    : fetchingKols.length > 0;
+  const pendingPosts = Number(counts.pending_posts || 0);
+  const totalPostsCount = Number(counts.posts || 0);
+  const analyzedPostsCount = Math.max(0, totalPostsCount - pendingPosts);
+  const progressPct = totalPostsCount > 0 ? Math.min(100, Math.round((analyzedPostsCount / totalPostsCount) * 100)) : 0;
+  const needsFastPoll =
+    fetchingKols.length > 0 || pendingPosts > 0 || Boolean(health?.poller?.analysis_running);
+
+  useEffect(() => {
+    if (!needsFastPoll) return undefined;
+    const timer = window.setInterval(() => {
+      refresh(true);
+      onRefreshHealth?.();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [needsFastPoll, refresh, onRefreshHealth]);
 
   return (
     <div className="dashboard-view">
@@ -1375,6 +1421,30 @@ function DashboardPage({
         quotes={quotes}
         onNavigate={onNavigate}
       />
+
+      {isSelectedFetching || pendingPosts > 0 ? (
+        <div className="live-progress-strip" role="status" aria-live="polite">
+          <div className="live-progress-top">
+            <span className="live-progress-label">
+              <LoaderCircle size={13} className="spin tone-good" />
+              {isSelectedFetching ? (
+                <>正在后台拉取 {activeKol ? `@${activeKol}` : fetchingKols.map((k) => `@${k.username}`).join(" ")} 推文…</>
+              ) : (
+                <>AI 逐条解析中 · 已完成 <strong className="mono">{analyzedPostsCount}/{totalPostsCount}</strong></>
+              )}
+            </span>
+            <span className="live-progress-meta mono">
+              {isSelectedFetching ? "拉取完成后自动显示" : `待解析 ${pendingPosts} · ${progressPct}%`}
+            </span>
+          </div>
+          <div className="live-progress-track">
+            <span
+              className={classNames("live-progress-fill", isSelectedFetching && "indeterminate")}
+              style={isSelectedFetching ? undefined : { width: `${progressPct}%` }}
+            />
+          </div>
+        </div>
+      ) : null}
 
       {loading && !data ? (
         <div className="loading-line"><LoaderCircle className="spin" size={16} />加载终端数据…</div>
@@ -1453,6 +1523,8 @@ function DashboardPage({
             quotes={quotes}
             pendingIds={data?.pending_post_ids}
             totalPosts={counts.posts}
+            activeKol={activeKol}
+            isFetching={Boolean(isSelectedFetching)}
             selectedPostId={locatedPostId}
             onClearSelectedPost={() => setLocatedPostId("")}
             onAnalyzePost={handleAnalyzeSinglePost}
@@ -2021,7 +2093,11 @@ export default function App() {
       <QuickSubscribeModal
         open={subscribeOpen}
         onClose={() => setSubscribeOpen(false)}
-        onSubscribed={() => {
+        onSubscribed={(createdKol) => {
+          if (createdKol?.username) {
+            setActiveKol(createdKol.username);
+            navigate("dash");
+          }
           setRefreshVersion((v) => v + 1);
           refreshHealth();
         }}

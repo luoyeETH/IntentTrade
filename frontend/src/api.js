@@ -79,9 +79,12 @@ export const updateKol = (username, payload) =>
 export const deleteKol = (username) =>
   deleteJson(`/api/kols/${encodeURIComponent(username)}`);
 
-export const fetchKol = (username, { limit = 20, analyze = false, maxAnalyze = 3 } = {}) =>
+export const fetchKol = (
+  username,
+  { limit = 20, analyze = false, maxAnalyze = 3, background = false } = {},
+) =>
   postJson(
-    `/api/kols/${encodeURIComponent(username)}/fetch?limit=${encodeURIComponent(limit)}&analyze=${analyze}&max_analyze=${encodeURIComponent(maxAnalyze)}`,
+    `/api/kols/${encodeURIComponent(username)}/fetch?limit=${encodeURIComponent(limit)}&analyze=${analyze}&max_analyze=${encodeURIComponent(maxAnalyze)}&background=${background}`,
   );
 
 export const syncKols = (payload = { analyze: false, max_analyze: 3, settle: true }) =>

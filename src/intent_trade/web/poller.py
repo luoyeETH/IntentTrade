@@ -98,22 +98,45 @@ def _fetch_once(pipe: Pipeline) -> dict[str, Any]:
     }
 
 
+_last_settle_monotonic = 0.0
+
+
 def _analysis_once(pipe: Pipeline, max_analyze: int) -> dict[str, Any]:
-    summary = pipe.run(
-        settle=True,
-        fetch=False,
+    """Analyze pending posts quickly; run market execution/settlement when needed."""
+    global _last_settle_monotonic
+
+    analyses, signals, notes = pipe.analyze_new_posts(
         vision=False,
         max_analyze=max_analyze,
     )
+    pending_after = len(pipe.pending_posts())
+    now = time.monotonic()
+    should_maintain = bool(signals) or pending_after == 0 or (now - _last_settle_monotonic >= 60.0)
+
+    new_trades = 0
+    settled_trades = 0
+    if should_maintain:
+        trades = pipe.execute_pending_signals()
+        new_trades = len([t for t in trades if t])
+        settled = pipe.broker.settle_open_trades(
+            path_resolution=pipe.settings.backtest.path_resolution
+        )
+        settled_trades = len(settled)
+        _last_settle_monotonic = time.monotonic()
+
+    signal_states: dict[str, int] = {}
+    for sig in pipe.storage.list_signals():
+        signal_states[sig.state.value] = signal_states.get(sig.state.value, 0) + 1
+
     return {
-        "analyses": summary.get("analyses"),
-        "structured_signals": summary.get("structured_signals"),
-        "notes": summary.get("notes"),
-        "new_trades": summary.get("new_trades"),
-        "settled_trades": summary.get("settled_trades"),
-        "waiting_signals": summary.get("waiting_signals"),
-        "ready_signals": summary.get("ready_signals"),
-        "pending_analyses": len(pipe.pending_posts()),
+        "analyses": len(analyses),
+        "structured_signals": len(signals),
+        "notes": len(notes),
+        "new_trades": new_trades,
+        "settled_trades": settled_trades,
+        "waiting_signals": signal_states.get("waiting_entry", 0),
+        "ready_signals": signal_states.get("ready", 0),
+        "pending_analyses": pending_after,
     }
 
 

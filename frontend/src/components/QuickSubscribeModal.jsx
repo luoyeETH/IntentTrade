@@ -9,7 +9,6 @@ export default function QuickSubscribeModal({ open, onClose, onSubscribed, notif
   const [tagsText, setTagsText] = useState("");
   const [weight, setWeight] = useState("1.0");
   const [fetchNow, setFetchNow] = useState(true);
-  const [analyzeNow, setAnalyzeNow] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const inputRef = useRef(null);
@@ -49,39 +48,21 @@ export default function QuickSubscribeModal({ open, onClose, onSubscribed, notif
         enabled: true,
         tags,
         fetch_now: fetchNow,
-        analyze: fetchNow && analyzeNow,
+        analyze: false,
+        background: true,
       });
       const handle = res.kol?.username || preview || username.trim();
-      const fetchInfo = res.fetch;
-      if (fetchInfo) {
-        if (fetchInfo.feed_error) {
-          notify?.({
-            tone: "warning",
-            title: `已订阅 @${handle}`,
-            detail: `首次拉取未成功：${fetchInfo.feed_error}`,
-          });
-        } else if (fetchInfo.analysis_errors?.length) {
-          notify?.({
-            tone: "warning",
-            title: `已订阅 @${handle} · 拉取 ${fetchInfo.fetched} 帖（+${fetchInfo.new_posts}）`,
-            detail: `AI 解析受限：${fetchInfo.analysis_errors[0].error}`,
-          });
-        } else {
-          notify?.({
-            tone: "success",
-            title: `已订阅 @${handle}`,
-            detail: `拉取 ${fetchInfo.fetched} 帖 · 新增 ${fetchInfo.new_posts} 帖${fetchInfo.analyzed ? ` · 解析 ${fetchInfo.analyzed} 帖` : ""}`,
-          });
-        }
-      } else {
-        notify?.({ tone: "success", title: `已订阅 @${handle}` });
-      }
+      notify?.({
+        tone: "success",
+        title: `已订阅 @${handle}`,
+        detail: fetchNow ? "正在后台拉取推文并逐条 AI 解析" : undefined,
+      });
       setUsername("");
       setDisplayName("");
       setTagsText("");
       setWeight("1.0");
-      onSubscribed?.(res.kol);
       onClose();
+      onSubscribed?.(res.kol);
     } catch (err) {
       setError(err.message || "订阅失败");
     } finally {
@@ -166,16 +147,7 @@ export default function QuickSubscribeModal({ open, onClose, onSubscribed, notif
                 checked={fetchNow}
                 onChange={(event) => setFetchNow(event.target.checked)}
               />
-              <span>立即拉取最新推文</span>
-            </label>
-            <label className="check-control">
-              <input
-                type="checkbox"
-                checked={fetchNow && analyzeNow}
-                disabled={!fetchNow}
-                onChange={(event) => setAnalyzeNow(event.target.checked)}
-              />
-              <span>同步触发 AI 解析</span>
+              <span>订阅后立即后台拉取</span>
             </label>
           </div>
 
@@ -196,7 +168,7 @@ export default function QuickSubscribeModal({ open, onClose, onSubscribed, notif
               disabled={submitting || !username.trim()}
             >
               {submitting ? <LoaderCircle size={14} className="spin" /> : <UserPlus size={14} />}
-              {submitting ? "订阅中…" : "确认订阅"}
+              {submitting ? "添加中…" : "确认订阅"}
             </button>
           </div>
         </form>

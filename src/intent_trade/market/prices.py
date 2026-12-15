@@ -34,6 +34,7 @@ class MarketDataService:
         self._history_sources: dict[str, str] = {}
         self._quotes: dict[str, tuple[float, MarketSnapshot]] = {}
         self._quote_errors: dict[str, str] = {}
+        self._binance_miss: dict[str, float] = {}
         self.fallback_path = settings.data_dir / "sample" / "price_fallback.json"
         self._fallback: dict[str, list[dict]] | None = None
         # Mock Twitter demos should settle against sample OHLC, not live yfinance levels.
@@ -73,6 +74,7 @@ class MarketDataService:
         self.asset_class_map[symbol] = asset_class
         self.yf_symbol_map[symbol] = yfinance_symbol
         self._quotes.pop(symbol, None)
+        self._binance_miss.pop(symbol, None)
 
     def get_klines(
         self,
@@ -211,6 +213,9 @@ class MarketDataService:
     def _fetch_binance_quote(self, symbol: str) -> Optional[MarketSnapshot]:
         """Live quote via Binance ticker (crypto) or bStock (*BUSDT for equities)."""
 
+        miss_ts = self._binance_miss.get(symbol)
+        if miss_ts and (time.time() - miss_ts) < 1800:
+            return None
         try:
             price, psym, tag = self.klines.get_last_price(
                 symbol,
@@ -218,7 +223,9 @@ class MarketDataService:
                 yfinance_symbol=self.resolve_yf_symbol(symbol),
             )
             if price is None:
+                self._binance_miss[symbol] = time.time()
                 return None
+            self._binance_miss.pop(symbol, None)
             return self._quote(
                 symbol,
                 float(price),

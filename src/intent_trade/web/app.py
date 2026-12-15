@@ -185,6 +185,7 @@ class KolCreatePayload(BaseModel):
     tags: list[str] = Field(default_factory=list)
     fetch_now: bool = True
     analyze: bool = False
+    background: bool = False
     limit: int = Field(default=20, ge=1, le=50)
 
 
@@ -412,9 +413,42 @@ def api_list_kols() -> dict[str, Any]:
     }
 
 
+_INFLIGHT_KOL_FETCHES: set[str] = set()
+_INFLIGHT_KOL_LOCK = threading.Lock()
+
+
+def _spawn_kol_fetch(pipe: Pipeline, username: str, *, limit: int = 20) -> bool:
+    """Kick off a non-blocking single-KOL fetch thread and wake analysis when done."""
+    key = username.lstrip("@").strip().lower()
+    with _INFLIGHT_KOL_LOCK:
+        if key in _INFLIGHT_KOL_FETCHES:
+            return False
+        _INFLIGHT_KOL_FETCHES.add(key)
+
+    pipe.storage.record_kol_fetch(username, status="fetching", new_count=0, error="")
+
+    def _worker() -> None:
+        try:
+            res = pipe.ingest_kol(username, limit=limit)
+            if res.get("new_posts"):
+                bg_poller.wakeup_analysis()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("background fetch for @%s failed: %s", username, exc)
+        finally:
+            with _INFLIGHT_KOL_LOCK:
+                _INFLIGHT_KOL_FETCHES.discard(key)
+
+    threading.Thread(
+        target=_worker,
+        name=f"intent-trade-fetch-{key[:16]}",
+        daemon=True,
+    ).start()
+    return True
+
+
 @app.post("/api/kols")
 def api_create_kol(payload: KolCreatePayload) -> dict[str, Any]:
-    """Subscribe a Twitter/X KOL and optionally fetch their latest posts immediately."""
+    """Subscribe a Twitter/X KOL and optionally fetch their latest posts."""
     pipe = _pipe()
     pipe.ensure_kols_seeded()
     try:
@@ -436,7 +470,11 @@ def api_create_kol(payload: KolCreatePayload) -> dict[str, Any]:
     )
 
     fetch_result: Optional[dict[str, Any]] = None
-    if payload.fetch_now:
+    queued = False
+    if payload.fetch_now and payload.background:
+        _spawn_kol_fetch(pipe, kol.username, limit=payload.limit)
+        queued = True
+    elif payload.fetch_now:
         fetch_result = _run_single_kol_fetch(
             pipe,
             kol.username,
@@ -457,6 +495,7 @@ def api_create_kol(payload: KolCreatePayload) -> dict[str, Any]:
     return {
         "ok": True,
         "created": existing is None,
+        "queued": queued,
         "kol": created_row,
         "fetch": fetch_result,
     }
@@ -598,6 +637,7 @@ def api_fetch_kol(
     limit: int = Query(20, ge=1, le=50),
     analyze: bool = Query(False),
     max_analyze: int = Query(3, ge=0, le=20),
+    background: bool = Query(False),
 ) -> dict[str, Any]:
     """Pull latest tweets for a specific KOL (and optionally analyze)."""
     pipe = _pipe()
@@ -606,6 +646,24 @@ def api_fetch_kol(
         handle = normalize_kol_username(username)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if background:
+        _spawn_kol_fetch(pipe, handle, limit=limit)
+        roster = _enriched_kols(pipe)
+        row = next((item for item in roster if item["username"].lower() == handle.lower()), None)
+        return {
+            "ok": True,
+            "queued": True,
+            "username": handle,
+            "fetched": 0,
+            "new_posts": 0,
+            "analyzed": 0,
+            "structured_signals": 0,
+            "notes": 0,
+            "feed_error": "",
+            "analysis_errors": [],
+            "pending_analyses": len(pipe.storage.pending_post_ids(kol=handle)),
+            "kol": row,
+        }
     result = _run_single_kol_fetch(
         pipe,
         handle,
