@@ -80,10 +80,10 @@ market:
 analysis:
   # llm (default, AI-driven) | hybrid | rule_based (emergency only)
   mode: llm
-  llm_model: grok-4.5
+  llm_model: auto/deepseek-v4-pro
   # Text-only relevance gate runs before any strict extraction or image read.
   # Empty uses llm_model; override with INTENT_TRADE_CLASSIFIER_MODEL if needed.
-  classifier_model: ""
+  classifier_model: auto/deepseek-v4.1-flash
   classifier_min_confidence: 0.7
   confidence_threshold: 0.55
   # deterministic fields only written when confidence >= this

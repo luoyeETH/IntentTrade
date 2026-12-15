@@ -146,4 +146,11 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     if path.exists():
         with path.open("r", encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
-    return Settings(**raw)
+    settings = Settings(**raw)
+    env_llm_model = (os.getenv("INTENT_TRADE_LLM_MODEL") or "").strip()
+    if env_llm_model:
+        settings.analysis.llm_model = env_llm_model
+    env_classifier_model = (os.getenv("INTENT_TRADE_CLASSIFIER_MODEL") or "").strip()
+    if env_classifier_model:
+        settings.analysis.classifier_model = env_classifier_model
+    return settings

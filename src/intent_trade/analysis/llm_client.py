@@ -94,6 +94,30 @@ def chat_json(
     )
 
 
+def _anthropic_base_url() -> Optional[str]:
+    """Normalize ANTHROPIC_BASE_URL so trailing '/v1' won't become '/v1/v1/messages'."""
+    raw = (os.getenv("ANTHROPIC_BASE_URL") or "").strip().rstrip("/")
+    if not raw:
+        return None
+    if raw.endswith("/v1"):
+        raw = raw[:-3].rstrip("/")
+    return raw or None
+
+
+def _make_anthropic_client(api_key: str, *, timeout: float, max_retries: int):
+    import anthropic
+
+    kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "timeout": timeout,
+        "max_retries": max(0, max_retries),
+    }
+    base_url = _anthropic_base_url()
+    if base_url:
+        kwargs["base_url"] = base_url
+    return anthropic.Anthropic(**kwargs)
+
+
 def chat_json_content(
     system: str,
     content: str | list[dict[str, Any]],
@@ -108,8 +132,6 @@ def chat_json_content(
     if not api_key:
         raise RuntimeError("ANTHROPIC_API_KEY not set")
 
-    import anthropic
-
     timeout = timeout if timeout is not None else float(
         os.getenv("INTENT_TRADE_LLM_TIMEOUT", "60")
     )
@@ -118,11 +140,8 @@ def chat_json_content(
         if max_retries is not None
         else int(os.getenv("INTENT_TRADE_LLM_MAX_RETRIES", "0"))
     )
-    # anthropic SDK reads ANTHROPIC_BASE_URL from env if present
-    client = anthropic.Anthropic(
-        api_key=api_key,
-        timeout=timeout,
-        max_retries=max(0, max_retries),
+    client = _make_anthropic_client(
+        api_key, timeout=timeout, max_retries=max_retries
     )
     msg = client.messages.create(
         model=model or default_model(),
@@ -164,10 +183,8 @@ def chat_json_agent(
         if max_retries is not None
         else int(os.getenv("INTENT_TRADE_LLM_MAX_RETRIES", "0"))
     )
-    client = anthropic.Anthropic(
-        api_key=api_key,
-        timeout=timeout,
-        max_retries=max(0, max_retries),
+    client = _make_anthropic_client(
+        api_key, timeout=timeout, max_retries=max_retries
     )
     messages: list[dict[str, Any]] = [{"role": "user", "content": user}]
     trace: list[dict[str, Any]] = []
