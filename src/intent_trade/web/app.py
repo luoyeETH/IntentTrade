@@ -289,6 +289,9 @@ def health() -> dict[str, Any]:
         "classifier_model": (
             s.analysis.classifier_model or s.analysis.llm_model
         ),
+        "vision_model": (
+            s.analysis.vision_model or s.analysis.llm_model
+        ),
         "classifier_min_confidence": s.analysis.classifier_min_confidence,
         "memory_enabled": s.analysis.memory_enabled,
         "memory_lookback_hours": s.analysis.memory_lookback_hours,

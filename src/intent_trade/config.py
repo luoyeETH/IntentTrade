@@ -58,8 +58,9 @@ class MarketConfig(BaseModel):
 
 class AnalysisConfig(BaseModel):
     mode: str = "llm"
-    llm_model: str = "grok-4.5"
+    llm_model: str = "auto/deepseek-v4.1-flash"
     classifier_model: str = ""
+    vision_model: str = ""
     classifier_min_confidence: float = 0.7
     confidence_threshold: float = 0.55
     structured_min_confidence: float = 0.7
@@ -153,4 +154,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     env_classifier_model = (os.getenv("INTENT_TRADE_CLASSIFIER_MODEL") or "").strip()
     if env_classifier_model:
         settings.analysis.classifier_model = env_classifier_model
+    env_vision_model = (os.getenv("INTENT_TRADE_VISION_MODEL") or "").strip()
+    if env_vision_model:
+        settings.analysis.vision_model = env_vision_model
     return settings

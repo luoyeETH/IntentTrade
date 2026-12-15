@@ -675,7 +675,11 @@ recent_kol_history:
         """Strictly extract a gated post from its text and original images."""
 
         model = self.config.llm_model or default_model()
-        vision_model = os.getenv("INTENT_TRADE_VISION_MODEL") or model
+        vision_model = (
+            os.getenv("INTENT_TRADE_VISION_MODEL")
+            or getattr(self.config, "vision_model", "")
+            or model
+        )
         catalog = self.ticker_map.catalog_for_prompt()
         active_history = (history or []) if self.config.memory_enabled else []
         prompt = f"""请一次完成这条帖子的多模态交易意图分析。
