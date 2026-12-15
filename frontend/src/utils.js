@@ -58,8 +58,11 @@ export const ANALYZER_LABELS = {
 };
 
 export const SOURCE_NAME_LABELS = {
+  auto: "免费自动链 (Bird → 公开源)",
   bird: "X Cookie (Bird)",
   bird_cli: "X Cookie (Bird)",
+  syndication: "X 公开源 (免Cookie)",
+  rss: "自定义 RSS",
   twitterapi_io: "TwitterAPI.io",
   rapidapi: "RapidAPI",
   x_api: "X 官方 API",

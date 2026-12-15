@@ -279,7 +279,14 @@ function Shell({
             <span>{status.label}</span>
             {pendingCount > 0 ? <em className="pending-pill mono">{pendingCount} 待析</em> : null}
             <div className="status-popover" role="tooltip">
-              <div><span>推特源</span><strong>{twitterSourceLabel(health?.source)}</strong></div>
+              <div>
+                <span>推特源</span>
+                <strong>
+                  {health?.feed_providers?.length > 1
+                    ? health.feed_providers.join(" → ")
+                    : twitterSourceLabel(health?.source)}
+                </strong>
+              </div>
               <div><span>轮询周期</span><strong>{health?.poll_interval_seconds ? `${health.poll_interval_seconds}s · #${health?.poller?.fetch_cycles ?? 0}` : "—"}</strong></div>
               <div><span>解析模型</span><strong>{health?.llm_model || "—"}</strong></div>
               <div><span>监控账号</span><strong>{health?.kols?.length ? health.kols.map((k) => `@${k}`).join(", ") : "无"}</strong></div>
@@ -386,7 +393,15 @@ function WatchlistRibbon({
               title={`${kol.display_name || `@${kol.username}`} · ${kol.posts_count} 帖 · ${kol.signals_count} 信号`}
             >
               <StatusDot
-                tone={!kol.enabled ? "neutral" : kol.last_fetch_status === "error" ? "danger" : "success"}
+                tone={
+                  !kol.enabled
+                    ? "neutral"
+                    : kol.last_fetch_status === "error"
+                      ? "danger"
+                      : kol.last_fetch_status === "empty"
+                        ? "warning"
+                        : "success"
+                }
               />
               <span className="kol-chip-name">{kol.display_name || `@${kol.username}`}</span>
               {kol.closed_trades > 0 ? (
@@ -1938,6 +1953,12 @@ export default function App() {
       });
       if (res.feed_error && !res.ok) {
         notify({ tone: "danger", title: "刷新推特失败", detail: res.feed_error });
+      } else if (res.total_fetched === 0 && (res.targets?.length || 0) > 0) {
+        notify({
+          tone: "warning",
+          title: "已连接数据源，但返回 0 条公开推文",
+          detail: "所订阅账号可能已清空、锁推或改名，可在「订阅」页添加活跃 KOL 测试",
+        });
       } else {
         notify({
           tone: res.feed_error ? "warning" : "success",

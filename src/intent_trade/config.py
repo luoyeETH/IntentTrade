@@ -17,11 +17,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class TwitterConfig(BaseModel):
     source: str = "mock"
-    poll_interval_seconds: int = 60
-    poll_jitter_seconds: int = 0
+    poll_interval_seconds: int = 300
+    poll_jitter_seconds: int = 30
+    kol_request_delay_seconds: float = 2.0
     max_posts_per_kol: int = 50
     include_media: bool = True
     bird_timeout_seconds: int = 60
+    rss_url_template: str = ""
     # When True, `intent-trade serve` runs independent background fetch and
     # analysis workers, without requiring a browser or manual 拉帖.
     auto_poll: bool = True

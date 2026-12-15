@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import time
 from typing import Any, Optional
 
 from rich.console import Console
@@ -193,18 +194,25 @@ class Pipeline:
             if self.storage.insert_post(p):
                 new_posts.append(p)
         if hasattr(self.storage, "record_kol_fetch"):
+            fetch_status = "ok" if posts else "empty"
             self.storage.record_kol_fetch(
                 handle,
-                status="ok",
+                status=fetch_status,
                 new_count=len(new_posts),
-                error="",
+                error=(
+                    ""
+                    if posts
+                    else "时间线返回 0 条公开推文（账号可能已锁推、清空或改名）"
+                ),
                 display_name=author_display,
             )
+        provider_name = getattr(self.feed, "last_provider", None) or self.settings.twitter.source
         return {
             "username": handle,
             "fetched": len(posts),
             "new_posts": new_posts,
             "posts": posts,
+            "provider": provider_name,
         }
 
     def ingest(self, usernames: Optional[list[str]] = None) -> list:
@@ -218,6 +226,13 @@ class Pipeline:
             return []
         console.print(f"[dim]fetching {targets} ...[/dim]")
         limit = self.settings.twitter.max_posts_per_kol
+        pacing = max(
+            0.0,
+            float(getattr(self.settings.twitter, "kol_request_delay_seconds", 0.0) or 0.0),
+        )
+        source_name = (getattr(self.settings.twitter, "source", "mock") or "mock").lower()
+        if source_name == "mock":
+            pacing = 0.0
 
         # Isolate per-KOL errors when the feed supports single-user fetching,
         # while staying compatible with minimal test doubles exposing only fetch_kols.
@@ -227,7 +242,9 @@ class Pipeline:
             new_all: list[SocialPost] = []
             errors: list[str] = []
             succeeded = 0
-            for handle in targets:
+            for idx, handle in enumerate(targets):
+                if idx > 0 and pacing > 0:
+                    time.sleep(pacing)
                 try:
                     res = self.ingest_kol(handle, limit=limit)
                     new_all.extend(res["new_posts"])

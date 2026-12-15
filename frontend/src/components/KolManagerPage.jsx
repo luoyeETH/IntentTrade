@@ -172,6 +172,12 @@ export default function KolManagerPage({
           title: `@${kol.username} 拉取 ${res.fetched} 帖（+${res.new_posts}）`,
           detail: `AI 解析暂不可用：${res.analysis_errors[0].error}`,
         });
+      } else if (res.fetched === 0) {
+        notify?.({
+          tone: "warning",
+          title: `@${kol.username} 返回 0 条公开推文`,
+          detail: "数据源正常，但该账号当前时间线为空（可能已锁推、清空或改名）",
+        });
       } else {
         notify?.({
           tone: "success",
@@ -446,9 +452,11 @@ export default function KolManagerPage({
                   const syncTone =
                     kol.last_fetch_status === "ok"
                       ? "success"
-                      : kol.last_fetch_status === "error"
-                        ? "danger"
-                        : "neutral";
+                      : kol.last_fetch_status === "empty"
+                        ? "warning"
+                        : kol.last_fetch_status === "error"
+                          ? "danger"
+                          : "neutral";
                   return (
                     <Fragment key={kol.username}>
                       <tr className={classNames(!kol.enabled && "muted-row")}>
@@ -545,16 +553,20 @@ export default function KolManagerPage({
                             <span>
                               {kol.last_fetch_status === "ok"
                                 ? "正常"
-                                : kol.last_fetch_status === "error"
-                                  ? "异常"
-                                  : "待首次拉取"}
+                                : kol.last_fetch_status === "empty"
+                                  ? "时间线为空"
+                                  : kol.last_fetch_status === "error"
+                                    ? "异常"
+                                    : "待首次拉取"}
                             </span>
                             {kol.last_fetch_status === "ok" && kol.last_fetch_new_count > 0 ? (
                               <em className="tone-good mono">+{kol.last_fetch_new_count}</em>
                             ) : null}
                           </div>
-                          {kol.last_fetch_error ? (
+                          {kol.last_fetch_status === "error" && kol.last_fetch_error ? (
                             <small className="tone-bad">{kol.last_fetch_error.slice(0, 64)}</small>
+                          ) : kol.last_fetch_status === "empty" ? (
+                            <small className="tone-warn">0 条公开推文（可能已锁推/清空）</small>
                           ) : kol.last_fetched_at ? (
                             <small className="mono">{compactTime(kol.last_fetched_at, health?.timezone)}</small>
                           ) : null}

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
+import time
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional
 
@@ -324,6 +330,44 @@ class BirdSocialFeed(SocialFeed):
         self.ct0 = ct0
         self.command = command
         self.timeout_seconds = max(10, int(timeout_seconds))
+        self._last_query_id_refresh = 0.0
+
+    def _bird_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        # PM2's Node IPC variables are inherited by the Python service. If they
+        # reach bird, its Node runtime treats an unrelated fd as an IPC channel.
+        env.pop("NODE_CHANNEL_FD", None)
+        env.pop("NODE_CHANNEL_SERIALIZATION_MODE", None)
+        env.update(
+            {
+                "AUTH_TOKEN": self.auth_token,
+                "CT0": self.ct0,
+                "NO_COLOR": "1",
+            }
+        )
+        return env
+
+    def _maybe_refresh_query_ids(self, stderr: str) -> bool:
+        """Auto-refresh X GraphQL query IDs at most once every 30 minutes."""
+        low = (stderr or "").lower()
+        if not any(tok in low for tok in ("404", "queryid", "query id", "graphql", "operation")):
+            return False
+        now = time.monotonic()
+        if now - self._last_query_id_refresh < 1800:
+            return False
+        self._last_query_id_refresh = now
+        try:
+            refreshed = subprocess.run(
+                [self.command, "query-ids", "--fresh", "--plain", "--no-color"],
+                capture_output=True,
+                text=True,
+                timeout=min(30, self.timeout_seconds),
+                env=self._bird_env(),
+                check=False,
+            )
+            return refreshed.returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            return False
 
     def _safe_error(self, value: str) -> str:
         message = value.strip()
@@ -387,18 +431,7 @@ class BirdSocialFeed(SocialFeed):
     ) -> list[SocialPost]:
         user = username.lstrip("@")
         count = min(20, max(1, int(limit)))
-        env = os.environ.copy()
-        # PM2's Node IPC variables are inherited by the Python service. If they
-        # reach bird, its Node runtime treats an unrelated fd as an IPC channel.
-        env.pop("NODE_CHANNEL_FD", None)
-        env.pop("NODE_CHANNEL_SERIALIZATION_MODE", None)
-        env.update(
-            {
-                "AUTH_TOKEN": self.auth_token,
-                "CT0": self.ct0,
-                "NO_COLOR": "1",
-            }
-        )
+        env = self._bird_env()
         args = [
             self.command,
             "user-tweets",
@@ -426,6 +459,18 @@ class BirdSocialFeed(SocialFeed):
             ) from exc
         except OSError as exc:
             raise RuntimeError(f"could not run bird CLI: {exc}") from exc
+        if result.returncode != 0 and self._maybe_refresh_query_ids(result.stderr):
+            try:
+                result = subprocess.run(
+                    args,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_seconds,
+                    env=env,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         if result.returncode != 0:
             raise RuntimeError(
                 f"bird failed for @{user}: {self._safe_error(result.stderr)}"
@@ -438,6 +483,309 @@ class BirdSocialFeed(SocialFeed):
         parsed = [post for post in posts if post is not None]
         parsed.sort(key=lambda post: post.created_at, reverse=True)
         return parsed[:count]
+
+
+_NEXT_DATA_RE = re.compile(
+    r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+    re.DOTALL | re.IGNORECASE,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_IMG_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+_STATUS_ID_RE = re.compile(r"/status/(\d+)")
+
+
+class SyndicationSocialFeed(SocialFeed):
+    """Zero-cookie, zero-API-key X profile reader via public syndication endpoint.
+
+    Caveat: X tightly rate-limits this endpoint (429 on bursts) and ranks entries
+    partly by popularity rather than strict recency. Best used for ultra-low-
+    frequency reads or as a free fallback when cookie auth is unavailable.
+    """
+
+    BASE = "https://syndication.twitter.com/srv/timeline-profile/screen-name"
+
+    def __init__(
+        self,
+        *,
+        proxy: Optional[str] = None,
+        timeout_seconds: float = 15.0,
+        rate_limit_cooldown_seconds: float = 120.0,
+    ) -> None:
+        self.proxy = proxy
+        self.timeout_seconds = max(5.0, float(timeout_seconds))
+        self.rate_limit_cooldown_seconds = float(rate_limit_cooldown_seconds)
+        self._rate_limited_until = 0.0
+
+    def fetch_user_posts(
+        self, username: str, limit: int = 50
+    ) -> list[SocialPost]:
+        import httpx
+
+        now = time.monotonic()
+        if now < self._rate_limited_until:
+            wait_s = max(1, int(self._rate_limited_until - now))
+            raise RuntimeError(
+                f"X syndication rate limited (429); cooling down {wait_s}s"
+            )
+
+        user = username.lstrip("@").strip()
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        client_kwargs: dict[str, object] = {
+            "timeout": self.timeout_seconds,
+            "headers": headers,
+            "follow_redirects": True,
+        }
+        if self.proxy:
+            client_kwargs["proxy"] = self.proxy
+        try:
+            with httpx.Client(**client_kwargs) as client:  # type: ignore[arg-type]
+                resp = client.get(f"{self.BASE}/{user}")
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"X syndication request failed for @{user}: {exc}") from exc
+
+        if resp.status_code == 429:
+            self._rate_limited_until = time.monotonic() + self.rate_limit_cooldown_seconds
+            raise RuntimeError(
+                "X syndication rate limited (429); slow down polling or use bird cookies"
+            )
+        if resp.status_code == 404:
+            return []
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"X syndication HTTP {resp.status_code} for @{user}"
+            )
+
+        match = _NEXT_DATA_RE.search(resp.text)
+        if not match:
+            raise RuntimeError(f"X syndication returned unexpected HTML for @{user}")
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("X syndication returned invalid JSON") from exc
+
+        entries = (
+            payload.get("props", {})
+            .get("pageProps", {})
+            .get("timeline", {})
+            .get("entries", [])
+        )
+        posts: list[SocialPost] = []
+        seen: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") != "tweet":
+                continue
+            tweet = (entry.get("content") or {}).get("tweet") or {}
+            if not isinstance(tweet, dict):
+                continue
+            tid = str(tweet.get("id_str") or tweet.get("id") or "")
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            text = str(tweet.get("full_text") or tweet.get("text") or "").strip()
+            if not text:
+                continue
+            author = tweet.get("user") if isinstance(tweet.get("user"), dict) else {}
+            uname = str(author.get("screen_name") or user).lstrip("@")
+            dname = str(author.get("name") or "")
+            media_urls, media_alts = _media_from_tweet(tweet)
+            quoted = tweet.get("quoted_tweet")
+            if isinstance(quoted, dict):
+                q_urls, q_alts = _media_from_tweet(quoted)
+                for u, alt in zip(q_urls, q_alts):
+                    if u not in media_urls:
+                        media_urls.append(u)
+                        media_alts.append(alt)
+            posts.append(
+                SocialPost(
+                    id=tid,
+                    platform="twitter",
+                    author_username=uname,
+                    author_display_name=dname,
+                    text=text,
+                    created_at=_parse_tweet_time(tweet.get("created_at")),
+                    url=f"https://x.com/{uname}/status/{tid}",
+                    media_urls=media_urls,
+                    media_alt_texts=media_alts,
+                    raw=tweet,
+                )
+            )
+        posts.sort(key=lambda p: p.created_at, reverse=True)
+        return posts[: max(1, int(limit))]
+
+
+class RssSocialFeed(SocialFeed):
+    """Read tweets from any RSS 2.0 / Atom URL template (e.g. self-hosted RSSHub or Nitter)."""
+
+    def __init__(
+        self,
+        url_template: str,
+        *,
+        proxy: Optional[str] = None,
+        timeout_seconds: float = 20.0,
+    ) -> None:
+        if "{username}" not in url_template:
+            raise RuntimeError(
+                "TWITTER_RSS_URL_TEMPLATE must contain '{username}', e.g. "
+                "http://127.0.0.1:1200/twitter/user/{username}"
+            )
+        self.url_template = url_template
+        self.proxy = proxy
+        self.timeout_seconds = max(5.0, float(timeout_seconds))
+
+    @staticmethod
+    def _clean_html(raw: str) -> str:
+        text = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.IGNORECASE)
+        text = re.sub(r"</p\s*>", "\n", text, flags=re.IGNORECASE)
+        text = _HTML_TAG_RE.sub("", text)
+        text = html.unescape(text)
+        lines = [line.strip() for line in text.splitlines()]
+        return "\n".join(line for line in lines if line).strip()
+
+    @staticmethod
+    def _parse_rss_time(value: Optional[str]) -> datetime:
+        if not value:
+            return datetime.utcnow()
+        try:
+            dt = parsedate_to_datetime(value)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt
+        except (TypeError, ValueError):
+            return _parse_tweet_time(value)
+
+    @staticmethod
+    def _local_tag(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1].lower()
+
+    def fetch_user_posts(
+        self, username: str, limit: int = 50
+    ) -> list[SocialPost]:
+        import httpx
+
+        user = username.lstrip("@").strip()
+        url = self.url_template.replace("{username}", user)
+        client_kwargs: dict[str, object] = {
+            "timeout": self.timeout_seconds,
+            "headers": {"User-Agent": "IntentTrade/1.0 (+rss)"},
+            "follow_redirects": True,
+        }
+        if self.proxy:
+            client_kwargs["proxy"] = self.proxy
+        try:
+            with httpx.Client(**client_kwargs) as client:  # type: ignore[arg-type]
+                resp = client.get(url)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"RSS feed request failed for @{user}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise RuntimeError(f"RSS feed HTTP {resp.status_code} for @{user}")
+
+        try:
+            root = ET.fromstring(resp.text)
+        except ET.ParseError as exc:
+            raise RuntimeError(f"RSS feed returned invalid XML for @{user}") from exc
+
+        posts: list[SocialPost] = []
+        items = [el for el in root.iter() if self._local_tag(el.tag) in ("item", "entry")]
+        for el in items:
+            title = ""
+            desc = ""
+            link = ""
+            guid = ""
+            pub = ""
+            author = ""
+            media_urls: list[str] = []
+
+            for child in el:
+                tag = self._local_tag(child.tag)
+                if tag == "title" and child.text:
+                    title = child.text.strip()
+                elif tag in ("description", "summary", "content", "encoded") and child.text:
+                    if len(child.text) > len(desc):
+                        desc = child.text
+                elif tag == "link":
+                    href = child.attrib.get("href") or (child.text or "").strip()
+                    if href:
+                        link = href
+                elif tag in ("guid", "id") and child.text:
+                    guid = child.text.strip()
+                elif tag in ("pubdate", "published", "updated") and child.text:
+                    pub = child.text.strip()
+                elif tag in ("author", "creator"):
+                    if child.text and child.text.strip():
+                        author = child.text.strip()
+                    else:
+                        for sub in child:
+                            if self._local_tag(sub.tag) == "name" and sub.text:
+                                author = sub.text.strip()
+                elif tag in ("enclosure", "content") and child.attrib.get("url"):
+                    u = child.attrib["url"]
+                    if u not in media_urls:
+                        media_urls.append(u)
+
+            for img in _HTML_IMG_RE.findall(desc or ""):
+                if img.startswith("http") and img not in media_urls:
+                    media_urls.append(img)
+
+            text = self._clean_html(desc) or self._clean_html(title)
+            if not text:
+                continue
+            status_match = _STATUS_ID_RE.search(link) or _STATUS_ID_RE.search(guid)
+            if status_match:
+                tid = status_match.group(1)
+            else:
+                tid = hashlib.sha1(f"{user}:{guid or link or text}".encode("utf-8")).hexdigest()[:16]
+            canonical_url = (
+                f"https://x.com/{user}/status/{tid}"
+                if status_match
+                else (link or f"https://x.com/{user}")
+            )
+            posts.append(
+                SocialPost(
+                    id=tid,
+                    platform="twitter",
+                    author_username=user,
+                    author_display_name=author.lstrip("@") if author else "",
+                    text=text,
+                    created_at=self._parse_rss_time(pub),
+                    url=canonical_url,
+                    media_urls=media_urls,
+                    media_alt_texts=["" for _ in media_urls],
+                    raw={"rss_link": link, "rss_guid": guid},
+                )
+            )
+        posts.sort(key=lambda p: p.created_at, reverse=True)
+        return posts[: max(1, int(limit))]
+
+
+class FallbackSocialFeed(SocialFeed):
+    """Try multiple free providers in priority order when one fails."""
+
+    def __init__(self, providers: list[tuple[str, SocialFeed]]) -> None:
+        if not providers:
+            raise RuntimeError("No social feed providers available")
+        self.providers = providers
+        self.provider_names = [name for name, _ in providers]
+        self.last_provider = providers[0][0]
+
+    def fetch_user_posts(
+        self, username: str, limit: int = 50
+    ) -> list[SocialPost]:
+        errors: list[str] = []
+        for name, provider in self.providers:
+            try:
+                posts = provider.fetch_user_posts(username, limit=limit)
+                self.last_provider = name
+                return posts
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{name}: {exc}")
+        raise RuntimeError(" | ".join(errors))
 
 
 class RapidApiTwitter241Feed(SocialFeed):
@@ -659,8 +1007,65 @@ class RapidApiTwitter241Feed(SocialFeed):
         return posts
 
 
+def _resolve_proxy(settings: Settings) -> Optional[str]:
+    proxy = (
+        getattr(settings.market, "http_proxy", "")
+        or os.getenv("INTENT_TRADE_HTTP_PROXY")
+        or os.getenv("HTTPS_PROXY")
+        or os.getenv("ALL_PROXY")
+        or ""
+    ).strip()
+    return proxy or None
+
+
 def create_social_feed(settings: Settings) -> SocialFeed:
     source = (settings.twitter.source or "mock").lower()
+    proxy = _resolve_proxy(settings)
+    rss_template = (
+        os.getenv("TWITTER_RSS_URL_TEMPLATE")
+        or getattr(settings.twitter, "rss_url_template", "")
+        or ""
+    ).strip()
+
+    if source in ("auto", "free", "hybrid"):
+        providers: list[tuple[str, SocialFeed]] = []
+        auth_token = os.getenv("TWITTER_AUTH_TOKEN") or os.getenv("AUTH_TOKEN") or ""
+        ct0 = os.getenv("TWITTER_CT0") or os.getenv("CT0") or ""
+        if auth_token and ct0:
+            command = os.getenv("TWITTER_BIRD_BIN") or "bird"
+            try:
+                providers.append(
+                    (
+                        "bird",
+                        BirdSocialFeed(
+                            auth_token,
+                            ct0,
+                            command=command,
+                            timeout_seconds=settings.twitter.bird_timeout_seconds,
+                        ),
+                    )
+                )
+            except RuntimeError:
+                pass
+        if rss_template:
+            try:
+                providers.append(("rss", RssSocialFeed(rss_template, proxy=proxy)))
+            except RuntimeError:
+                pass
+        providers.append(("syndication", SyndicationSocialFeed(proxy=proxy)))
+        return FallbackSocialFeed(providers)
+
+    if source in ("syndication", "x_syndication", "public"):
+        return SyndicationSocialFeed(proxy=proxy)
+
+    if source in ("rss", "rsshub", "nitter"):
+        if not rss_template:
+            raise RuntimeError(
+                "twitter.source=rss requires TWITTER_RSS_URL_TEMPLATE "
+                "(e.g. http://127.0.0.1:1200/twitter/user/{username})"
+            )
+        return RssSocialFeed(rss_template, proxy=proxy)
+
     if source in ("bird", "bird_cli", "cookie"):
         auth_token = os.getenv("TWITTER_AUTH_TOKEN") or os.getenv("AUTH_TOKEN") or ""
         ct0 = os.getenv("TWITTER_CT0") or os.getenv("CT0") or ""

@@ -255,9 +255,13 @@ def health() -> dict[str, Any]:
     active_kols: list[str] = [k.username for k in s.kols if k.enabled]
     total_kols = len(active_kols)
     pending_count = 0
+    feed_providers: list[str] = []
+    feed_last_provider = s.twitter.source
     try:
         pipe = _pipe()
         feed_error = pipe.feed_error
+        feed_providers = list(getattr(pipe.feed, "provider_names", []) or [s.twitter.source])
+        feed_last_provider = str(getattr(pipe.feed, "last_provider", "") or s.twitter.source)
         pipe.ensure_kols_seeded()
         all_kols = pipe.storage.list_kols(enabled_only=False)
         active_kols = [k.username for k in all_kols if k.enabled]
@@ -269,6 +273,8 @@ def health() -> dict[str, Any]:
     return {
         "ok": True,
         "source": s.twitter.source,
+        "feed_providers": feed_providers,
+        "feed_last_provider": feed_last_provider,
         "poll_interval_seconds": s.twitter.poll_interval_seconds,
         "auto_poll": bool(getattr(s.twitter, "auto_poll", True)),
         "auto_poll_max_analyze": int(
@@ -571,6 +577,7 @@ def _run_single_kol_fetch(
         "username": handle,
         "fetched": res["fetched"],
         "new_posts": len(new_posts),
+        "provider": res.get("provider") or pipe.settings.twitter.source,
         "analyzed": len(analyses_out),
         "structured_signals": signals_total,
         "notes": notes_total,
