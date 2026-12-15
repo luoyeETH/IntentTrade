@@ -12,6 +12,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -44,12 +45,18 @@ async def lifespan(_app: FastAPI):
     )
     bg_poller.start()
     try:
+        pipe = _pipe()
+        pipe.market.warm_quotes_async(pipe.storage.list_symbols())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         yield
     finally:
         bg_poller.stop()
 
 
 app = FastAPI(title="IntentTrade", version="0.1.0", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=500)
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -93,11 +100,19 @@ def _model_payload(model: Any, timezone_name: str) -> dict[str, Any]:
 
 
 def _refresh_signal_decisions(pipe: Pipeline, signals: list) -> list:
-    """Refresh non-terminal waiting signals against the latest warm quotes."""
-    terminal_states = {"executed", "superseded", "expired", "rejected"}
+    """Refresh active pending signals against warm quotes without stalling HTTP."""
+    active_states = {
+        "waiting_entry",
+        "ready",
+        "waiting_market_data",
+        "waiting_risk_limit",
+    }
+    cached_quotes = getattr(pipe.market, "_quotes", {})
     changed = False
     for signal in signals:
-        if signal.executed or signal.state.value in terminal_states:
+        if signal.executed or signal.state.value not in active_states:
+            continue
+        if signal.symbol not in cached_quotes:
             continue
         pipe.broker.evaluate_signal(signal)
         changed = True
@@ -105,22 +120,26 @@ def _refresh_signal_decisions(pipe: Pipeline, signals: list) -> list:
 
 
 def _fetch_quotes_parallel(
-    pipe: Pipeline, symbols: list[str], timezone_name: str
+    pipe: Pipeline,
+    symbols: list[str],
+    timezone_name: str,
+    *,
+    swr: bool = True,
 ) -> dict[str, Any]:
-    """Fetch current quotes concurrently so overview loads fast on cold cache."""
+    """Fetch quotes concurrently; in SWR mode never stall UI on expired quotes."""
     if not symbols:
         return {}
+    getter = (
+        pipe.market.get_snapshot_swr
+        if swr and hasattr(pipe.market, "get_snapshot_swr")
+        else pipe.market.get_current_snapshot
+    )
     if len(symbols) == 1:
         sym = symbols[0]
-        return {
-            sym: _model_payload(pipe.market.get_current_snapshot(sym), timezone_name)
-        }
+        return {sym: _model_payload(getter(sym), timezone_name)}
     quotes: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=min(6, len(symbols))) as pool:
-        futures = {
-            sym: pool.submit(pipe.market.get_current_snapshot, sym)
-            for sym in symbols
-        }
+        futures = {sym: pool.submit(getter, sym) for sym in symbols}
         for sym, fut in futures.items():
             try:
                 quotes[sym] = _model_payload(fut.result(), timezone_name)
@@ -134,6 +153,22 @@ def _fetch_quotes_parallel(
                     "error": str(exc),
                 }
     return quotes
+
+
+def _slim_post_payload(post: SocialPost, timezone_name: str) -> dict[str, Any]:
+    """Serialize post without massive unused raw Twitter GraphQL blob."""
+    return {
+        "id": post.id,
+        "platform": post.platform,
+        "author_username": post.author_username,
+        "author_display_name": post.author_display_name,
+        "text": post.text,
+        "created_at": _display_payload(post.created_at, timezone_name),
+        "url": post.url,
+        "media_urls": post.media_urls,
+        "media_alt_texts": post.media_alt_texts,
+        "fetched_at": _display_payload(post.fetched_at, timezone_name),
+    }
 
 
 def _enriched_kols(pipe: Pipeline) -> list[dict[str, Any]]:
@@ -202,6 +237,7 @@ class KolSyncPayload(BaseModel):
     analyze: bool = False
     max_analyze: int = Field(default=3, ge=0, le=50)
     settle: bool = True
+    background: bool = False
     limit: Optional[int] = Field(default=None, ge=1, le=50)
 
 
@@ -312,6 +348,13 @@ def health() -> dict[str, Any]:
     }
 
 
+@app.get("/api/symbols")
+def api_symbols() -> dict[str, Any]:
+    """Fast distinct tradeable symbols list for Timeline quick-selector."""
+    pipe = _pipe()
+    return {"symbols": pipe.storage.list_symbols()}
+
+
 @app.get("/api/overview")
 def overview(
     kol: Optional[str] = Query(None, description="Optional KOL username filter"),
@@ -329,8 +372,8 @@ def overview(
             if signal.symbol not in {"UNKNOWN", "N/A", ""}
         }
     )
-    # Warm quotes concurrently before evaluating any waiting signals.
-    quotes = _fetch_quotes_parallel(pipe, symbols, timezone_name)
+    # Serve cached quotes immediately (SWR) and refresh stale quotes in background.
+    quotes = _fetch_quotes_parallel(pipe, symbols, timezone_name, swr=True)
     all_signals = _refresh_signal_decisions(pipe, raw_signals)
     signals = (
         [
@@ -341,10 +384,10 @@ def overview(
         if clean_kol
         else all_signals
     )
-    recent_posts = st.list_posts(username=clean_kol, limit=post_limit)
+    recent_posts = st.list_posts(username=clean_kol, limit=post_limit, include_raw=False)
     # Ensure every visible signal's original tweet is included in PostReviewWorkspace.
     signal_post_ids = [s.post_id for s in signals[:80] if s.post_id]
-    linked_posts_map = st.get_posts_by_ids(signal_post_ids)
+    linked_posts_map = st.get_posts_by_ids(signal_post_ids, include_raw=False)
     posts_by_id = {p.id: p for p in recent_posts}
     for pid, post in linked_posts_map.items():
         if pid not in posts_by_id:
@@ -360,13 +403,15 @@ def overview(
     signal_states: dict[str, int] = {}
     for signal in signals:
         signal_states[signal.state.value] = signal_states.get(signal.state.value, 0) + 1
-    base_counts = st.counts()
     if clean_kol:
-        act = st.kol_activity_summary().get(clean_kol.lower()) or {}
+        roster_row = next(
+            (r for r in kol_roster if r["username"].lower() == clean_kol.lower()),
+            {},
+        )
         counts_payload = {
-            "posts": int(act.get("posts_count") or len(posts)),
-            "signals": int(act.get("signals_count") or len(signals)),
-            "notes": int(act.get("notes_count") or len(notes)),
+            "posts": int(roster_row.get("posts_count") or len(posts)),
+            "signals": int(roster_row.get("signals_count") or len(signals)),
+            "notes": int(roster_row.get("notes_count") or len(notes)),
             "trades": len(trades),
             "open_trades": sum(1 for t in trades if t.status.value == "open"),
             "pending_posts": len(pending_ids),
@@ -375,6 +420,7 @@ def overview(
             "ready_signals": signal_states.get("ready", 0),
         }
     else:
+        base_counts = st.counts()
         counts_payload = {
             **base_counts,
             "open_trades": sum(1 for t in trades if t.status.value == "open"),
@@ -385,7 +431,7 @@ def overview(
         }
     return {
         "counts": counts_payload,
-        "posts": [_model_payload(p, timezone_name) for p in posts],
+        "posts": [_slim_post_payload(p, timezone_name) for p in posts],
         "signals": [_model_payload(s, timezone_name) for s in signals[:80]],
         "notes": [_model_payload(n, timezone_name) for n in notes[:120]],
         "trades": [_model_payload(t, timezone_name) for t in trades[:60]],
@@ -708,6 +754,28 @@ def api_sync_kols(payload: Optional[KolSyncPayload] = None) -> dict[str, Any]:
         }
 
     limit = body.limit or pipe.settings.twitter.max_posts_per_kol
+    if body.background:
+        for handle in targets:
+            _spawn_kol_fetch(pipe, handle, limit=limit)
+        if body.analyze:
+            bg_poller.wakeup_analysis()
+        return {
+            "ok": True,
+            "queued": True,
+            "targets": targets,
+            "results": [],
+            "total_fetched": 0,
+            "total_new_posts": 0,
+            "analyzed": 0,
+            "structured_signals": 0,
+            "notes": 0,
+            "new_trades": 0,
+            "settled_trades": 0,
+            "feed_error": "",
+            "analysis_error": "",
+            "pending_analyses": len(pipe.storage.pending_post_ids()),
+        }
+
     per_kol: list[dict[str, Any]] = []
     total_fetched = 0
     total_new = 0
@@ -845,9 +913,12 @@ def symbol_view(symbol: str) -> dict[str, Any]:
     snapshot = _display_payload(
         pipe.storage.symbol_snapshot(resolved, timezone_name), timezone_name
     )
-    snapshot["quote"] = _model_payload(
-        pipe.market.get_current_snapshot(resolved), timezone_name
+    getter = (
+        pipe.market.get_snapshot_swr
+        if hasattr(pipe.market, "get_snapshot_swr")
+        else pipe.market.get_current_snapshot
     )
+    snapshot["quote"] = _model_payload(getter(resolved), timezone_name)
     return snapshot
 
 
@@ -1157,8 +1228,27 @@ def api_run(
     max_analyze: int = Query(10, ge=0, le=50),
     settle: bool = Query(True),
     vision: bool = Query(False),
+    background: bool = Query(False),
 ) -> dict[str, Any]:
     pipe = _pipe()
+    if background:
+        if not skip_fetch:
+            for handle in pipe.active_kol_usernames():
+                _spawn_kol_fetch(pipe, handle, limit=pipe.settings.twitter.max_posts_per_kol)
+        bg_poller.wakeup_analysis()
+        return {
+            "ok": True,
+            "queued": True,
+            "new_posts": 0,
+            "analyses": 0,
+            "structured_signals": 0,
+            "notes": 0,
+            "new_trades": 0,
+            "settled_trades": 0,
+            "feed_error": pipe.feed_error,
+            "analysis_error": "",
+            "pending_analyses": len(pipe.storage.pending_post_ids()),
+        }
     posts_new = pipe.ingest() if not skip_fetch else []
     analyses: list = []
     signals: list = []

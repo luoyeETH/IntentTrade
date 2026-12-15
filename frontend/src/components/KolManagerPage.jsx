@@ -17,6 +17,8 @@ import {
   deleteKol,
   fetchKol,
   getKols,
+  peekKols,
+  prefetchOverview,
   runPipeline,
   syncKols,
   updateKol,
@@ -54,9 +56,16 @@ export default function KolManagerPage({
   notify,
   refreshVersion = 0,
 }) {
-  const [kols, setKols] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [meta, setMeta] = useState({});
+  const initial = peekKols();
+  const [kols, setKols] = useState(() => initial?.kols || []);
+  const [loading, setLoading] = useState(() => !initial);
+  const [meta, setMeta] = useState(() => ({
+    total: initial?.total ?? 0,
+    enabled: initial?.enabled ?? 0,
+    source: initial?.source || "",
+    feedReady: initial?.feed_ready !== false,
+    feedError: initial?.feed_error || "",
+  }));
 
   const [newHandle, setNewHandle] = useState("");
   const [newName, setNewName] = useState("");
@@ -93,7 +102,7 @@ export default function KolManagerPage({
     }
   }, [notify]);
 
-  useEffect(() => { load(); }, [load, refreshVersion]);
+  useEffect(() => { load(Boolean(peekKols())); }, [load, refreshVersion]);
 
   const hasLiveWork = kols.some(
     (item) => item.last_fetch_status === "fetching" || (item.pending_count || 0) > 0,
@@ -149,19 +158,25 @@ export default function KolManagerPage({
   };
 
   const handleToggle = async (kol) => {
-    if (togglingUser) return;
+    if (togglingUser === kol.username) return;
+    const nextEnabled = !kol.enabled;
     setTogglingUser(kol.username);
+    // Optimistic flip on frame 0
+    setKols((curr) =>
+      curr.map((item) => (item.username === kol.username ? { ...item, enabled: nextEnabled } : item)),
+    );
     try {
-      await updateKol(kol.username, { enabled: !kol.enabled });
-      setKols((curr) =>
-        curr.map((item) => (item.username === kol.username ? { ...item, enabled: !kol.enabled } : item)),
-      );
+      await updateKol(kol.username, { enabled: nextEnabled });
       onRefreshHealth?.();
       notify?.({
         tone: "info",
-        title: `@${kol.username} ${!kol.enabled ? "已恢复监控" : "已暂停监控"}`,
+        title: `@${kol.username} ${nextEnabled ? "已恢复监控" : "已暂停监控"}`,
       });
     } catch (err) {
+      // Revert on failure
+      setKols((curr) =>
+        curr.map((item) => (item.username === kol.username ? { ...item, enabled: kol.enabled } : item)),
+      );
       notify?.({ tone: "danger", title: "更新状态失败", detail: err.message });
     } finally {
       setTogglingUser("");
@@ -195,29 +210,25 @@ export default function KolManagerPage({
   const handleSyncAll = async (analyze = false) => {
     if (syncingAll) return;
     setSyncingAll(true);
+    setKols((curr) =>
+      curr.map((item) => (item.enabled ? { ...item, last_fetch_status: "fetching" } : item)),
+    );
     try {
-      const res = await syncKols({ analyze, max_analyze: analyze ? 5 : 0, settle: true });
-      if (res.analysis_error) {
-        notify?.({
-          tone: "warning",
-          title: `推文刷新完成（拉取 ${res.total_fetched} · 新增 ${res.total_new_posts}）`,
-          detail: `AI 解析受限：${res.analysis_error}`,
-        });
-      } else if (res.feed_error && !res.ok) {
-        notify?.({ tone: "danger", title: "拉取失败", detail: res.feed_error });
-      } else {
-        const parts = [`拉取 ${res.total_fetched} 帖`, `新增 ${res.total_new_posts} 帖`];
-        if (analyze) parts.push(`解析 ${res.analyzed} 帖`, `信号 +${res.structured_signals}`);
-        notify?.({
-          tone: res.feed_error ? "warning" : "success",
-          title: analyze ? "全部同步与解析完成" : "全部推特刷新完成",
-          detail: res.feed_error ? `${parts.join(" · ")} · 部分异常：${res.feed_error}` : parts.join(" · "),
-        });
-      }
-      await load(true);
+      const res = await syncKols({
+        analyze,
+        max_analyze: analyze ? 5 : 0,
+        settle: true,
+        background: true,
+      });
+      notify?.({
+        tone: "info",
+        title: analyze ? "已启动后台同步与 AI 解析" : "已启动全部推特后台刷新",
+        detail: `目标 ${res.targets?.length || enabledCount} 个 KOL，结果将逐条更新`,
+      });
       onRefreshHealth?.();
     } catch (err) {
       notify?.({ tone: "danger", title: "同步失败", detail: err.message });
+      await load(true);
     } finally {
       setSyncingAll(false);
     }
@@ -227,17 +238,12 @@ export default function KolManagerPage({
     if (analyzingQueue) return;
     setAnalyzingQueue(true);
     try {
-      const res = await runPipeline({ skipFetch: true, maxAnalyze: 5, settle: true });
-      if (res.analysis_error) {
-        notify?.({ tone: "warning", title: "AI 解析未完成", detail: res.analysis_error });
-      } else {
-        notify?.({
-          tone: "success",
-          title: "队列解析完成",
-          detail: `解析 ${res.analyses} 帖 · 新信号 ${res.structured_signals} · 待处理 ${res.pending_analyses}`,
-        });
-      }
-      await load(true);
+      await runPipeline({ skipFetch: true, maxAnalyze: 5, settle: true, background: true });
+      notify?.({
+        tone: "info",
+        title: "已唤醒后台 AI 解析队列",
+        detail: "将按条持续解析并实时刷新结果",
+      });
       onRefreshHealth?.();
     } catch (err) {
       notify?.({ tone: "danger", title: "解析请求失败", detail: err.message });
@@ -592,6 +598,7 @@ export default function KolManagerPage({
                             <button
                               type="button"
                               className="mini-action"
+                              onMouseEnter={() => prefetchOverview(kol.username)}
                               onClick={() => onSelectKol?.(kol.username)}
                               title="在总览中查看该 KOL"
                             >

@@ -341,7 +341,11 @@ class Storage:
         return self.insert_post(post)
 
     def list_posts(
-        self, username: Optional[str] = None, limit: int = 200
+        self,
+        username: Optional[str] = None,
+        limit: int = 200,
+        *,
+        include_raw: bool = True,
     ) -> list[SocialPost]:
         q = select(posts_t).order_by(posts_t.c.created_at.desc()).limit(limit)
         if username:
@@ -361,7 +365,7 @@ class Storage:
                 media_urls=_uj(r["media_urls_json"], []),
                 media_alt_texts=_uj(r["media_alt_texts_json"], []),
                 media_transcripts=_uj(r["media_transcripts_json"], []),
-                raw=_uj(r["raw_json"], {}),
+                raw=_uj(r["raw_json"], {}) if include_raw else {},
                 fetched_at=r["fetched_at"] or datetime.utcnow(),
             )
             for r in rows
@@ -404,7 +408,9 @@ class Storage:
             fetched_at=r["fetched_at"] or datetime.utcnow(),
         )
 
-    def get_posts_by_ids(self, post_ids: list[str]) -> dict[str, SocialPost]:
+    def get_posts_by_ids(
+        self, post_ids: list[str], *, include_raw: bool = True
+    ) -> dict[str, SocialPost]:
         """Batch-load posts keyed by id (missing ids omitted)."""
 
         ids = [str(x) for x in post_ids if x]
@@ -429,10 +435,22 @@ class Storage:
                 media_urls=_uj(r["media_urls_json"], []),
                 media_alt_texts=_uj(r["media_alt_texts_json"], []),
                 media_transcripts=_uj(r["media_transcripts_json"], []),
-                raw=_uj(r["raw_json"], {}),
+                raw=_uj(r["raw_json"], {}) if include_raw else {},
                 fetched_at=r["fetched_at"] or datetime.utcnow(),
             )
         return out
+
+    def list_symbols(self) -> list[str]:
+        """Return distinct tradeable symbols across signals and notes (< 1ms)."""
+        skip = {"UNKNOWN", "N/A", "NONE", "NULL", ""}
+        with self.engine.begin() as conn:
+            sig_syms = set(conn.scalars(select(signals_t.c.symbol).distinct()))
+            note_syms = set(conn.scalars(select(notes_t.c.symbol).distinct()))
+        return sorted(
+            str(s).strip()
+            for s in (sig_syms | note_syms)
+            if s and str(s).strip().upper() not in skip
+        )
 
     def counts(self) -> dict[str, int]:
         """Return journal counts without truncating the dashboard metrics."""

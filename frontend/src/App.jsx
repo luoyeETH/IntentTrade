@@ -24,9 +24,16 @@ import {
   analyzePost,
   getHealth,
   getOverview,
+  getSymbols,
   getTimelineKlines,
   getTimelineSnapshot,
+  peekOverview,
+  peekTimelineKlines,
+  peekTimelineSnapshot,
   postJson,
+  prefetchKols,
+  prefetchOverview,
+  prefetchTimeline,
   runPipeline,
   syncKols,
 } from "./api";
@@ -263,6 +270,11 @@ function Shell({
                 key={id}
                 className={classNames("nav-link", route === id || (id === "dash" && route === "overview") ? "active" : "")}
                 href={pathForTab(id)}
+                onMouseEnter={() => {
+                  if (id === "kols") prefetchKols();
+                  else if (id === "timeline") prefetchTimeline(symbol || "SNDK");
+                  else if (id === "dash") prefetchOverview("");
+                }}
                 onClick={(event) => { event.preventDefault(); onNavigate(id); }}
               >
                 <Icon size={14} />
@@ -376,6 +388,7 @@ function WatchlistRibbon({
         <button
           type="button"
           className={classNames("kol-chip", !activeKol && "active")}
+          onMouseEnter={() => prefetchOverview("")}
           onClick={() => onSelectKol("")}
         >
           <span>全部 KOL</span>
@@ -391,6 +404,7 @@ function WatchlistRibbon({
               type="button"
               key={kol.username}
               className={classNames("kol-chip", selected && "active", !kol.enabled && "paused")}
+              onMouseEnter={() => prefetchOverview(kol.username)}
               onClick={() => onSelectKol(selected ? "" : kol.username)}
               title={`${kol.display_name || `@${kol.username}`} · ${kol.posts_count} 帖 · ${kol.signals_count} 信号`}
             >
@@ -444,6 +458,7 @@ function WatchlistRibbon({
               key={sym}
               href={pathForTab("timeline", { symbol: sym })}
               className="ticker-pill"
+              onMouseEnter={() => prefetchTimeline(sym)}
               onClick={(event) => {
                 event.preventDefault();
                 onNavigate("timeline", { symbol: sym });
@@ -604,6 +619,7 @@ function SignalTable({ signals = [], quotes = {}, navigate, previousIds, onLocat
                     <a
                       className="sym-link mono"
                       href={pathForTab("timeline", { symbol: signal.symbol })}
+                      onMouseEnter={() => prefetchTimeline(signal.symbol)}
                       onClick={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
@@ -1032,6 +1048,11 @@ function PostReviewWorkspace({
   const [userChoseFilter, setUserChoseFilter] = useState(false);
   const [query, setQuery] = useState("");
   const feedRef = useRef(null);
+  const scrollRafRef = useRef(0);
+
+  useEffect(() => () => {
+    if (scrollRafRef.current) window.cancelAnimationFrame(scrollRafRef.current);
+  }, []);
 
   useEffect(() => {
     setUserChoseFilter(false);
@@ -1114,14 +1135,18 @@ function PostReviewWorkspace({
 
   const handleScroll = (event) => {
     const container = event.currentTarget;
-    const items = [...container.querySelectorAll("[data-post-id]")];
-    const threshold = container.scrollTop + 72;
-    let current = items[0];
-    for (const item of items) {
-      if (item.offsetTop <= threshold) current = item;
-      else break;
-    }
-    if (current?.dataset.postId) setActivePostId(current.dataset.postId);
+    if (scrollRafRef.current) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const items = container.querySelectorAll("[data-post-id]");
+      const threshold = container.scrollTop + 72;
+      let current = items[0];
+      for (const item of items) {
+        if (item.offsetTop <= threshold) current = item;
+        else break;
+      }
+      if (current?.dataset.postId) setActivePostId(current.dataset.postId);
+    });
   };
 
   return (
@@ -1258,8 +1283,8 @@ function DashboardPage({
   notify,
   refreshVersion = 0,
 }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState(() => peekOverview(activeKol));
+  const [loading, setLoading] = useState(() => !peekOverview(activeKol));
   const [signalFilter, setSignalFilter] = useState("all");
   const [signalQuery, setSignalQuery] = useState("");
   const [bottomTab, setBottomTab] = useState("trades");
@@ -1270,18 +1295,31 @@ function DashboardPage({
   const [syncAnalyzing, setSyncAnalyzing] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState("");
   const previousSignalIds = useRef([]);
+  const requestSeqRef = useRef(0);
 
   const refresh = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
+    const seq = ++requestSeqRef.current;
+    const cached = peekOverview(activeKol);
+    if (!silent) {
+      if (cached) {
+        // Instant 0ms frame switch using cache or optimistic slice
+        setData(cached);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    }
     try {
       const next = await getOverview(activeKol, 80);
+      if (seq !== requestSeqRef.current) return;
       setLastIds(previousSignalIds.current);
       setData(next);
       previousSignalIds.current = (next.signals || []).map((signal) => signal.id);
     } catch (_) {
-      if (!silent) setData(null);
+      if (seq !== requestSeqRef.current) return;
+      if (!silent && !cached) setData(null);
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
   }, [activeKol]);
 
@@ -1329,24 +1367,19 @@ function DashboardPage({
   const handleAnalyzePending = useCallback(async () => {
     setAnalyzingQueue(true);
     try {
-      const res = await runPipeline({ skipFetch: true, maxAnalyze: 5, settle: true });
-      if (res.analysis_error) {
-        notify?.({ tone: "warning", title: "AI 解析受限", detail: res.analysis_error });
-      } else {
-        notify?.({
-          tone: "success",
-          title: "解析队列已更新",
-          detail: `完成 ${res.analyses} 帖 · 信号 +${res.structured_signals}`,
-        });
-      }
-      await refresh(true);
+      await runPipeline({ skipFetch: true, maxAnalyze: 5, settle: true, background: true });
+      notify?.({
+        tone: "info",
+        title: "已唤醒后台 AI 解析队列",
+        detail: "解析结果将逐条实时呈现",
+      });
       onRefreshHealth?.();
     } catch (err) {
       notify?.({ tone: "danger", title: "解析失败", detail: err.message });
     } finally {
       setAnalyzingQueue(false);
     }
-  }, [notify, refresh, onRefreshHealth]);
+  }, [notify, onRefreshHealth]);
 
   const handleSyncAndAnalyze = useCallback(async () => {
     setSyncAnalyzing(true);
@@ -1356,21 +1389,14 @@ function DashboardPage({
         analyze: true,
         max_analyze: 5,
         settle: true,
+        background: true,
       });
-      if (res.analysis_error) {
-        notify?.({
-          tone: "warning",
-          title: `推文刷新成功（+${res.total_new_posts}）`,
-          detail: `AI 解析受限：${res.analysis_error}`,
-        });
-      } else {
-        notify?.({
-          tone: res.feed_error ? "warning" : "success",
-          title: "同步与解析完成",
-          detail: `拉取 ${res.total_fetched} · 新增 ${res.total_new_posts} · 解析 ${res.analyzed} · 信号 +${res.structured_signals}`,
-        });
-      }
-      await refresh(true);
+      notify?.({
+        tone: "info",
+        title: "已启动后台同步与解析",
+        detail: `目标 ${res.targets?.length || 0} 个 KOL，结果将逐条更新`,
+      });
+      refresh(true);
       onRefreshHealth?.();
     } catch (err) {
       notify?.({ tone: "danger", title: "同步失败", detail: err.message });
@@ -1643,38 +1669,62 @@ function TimelineEvent({ event }) {
 }
 
 function TimelinePage({ initialSymbol, onNavigate }) {
-  const [symbol, setSymbol] = useState(initialSymbol || "SNDK");
+  const initSym = initialSymbol || "SNDK";
+  const [symbol, setSymbol] = useState(initSym);
   const [symbols, setSymbols] = useState(DEFAULT_SYMBOLS);
-  const [input, setInput] = useState(initialSymbol || "SNDK");
+  const [input, setInput] = useState(initSym);
   const [interval, setInterval] = useState("15m");
   const [eventFilters, setEventFilters] = useState({ long: true, short: true, trade: true, note: true });
-  const [snapshot, setSnapshot] = useState(null);
-  const [chartData, setChartData] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [snapshot, setSnapshot] = useState(() => peekTimelineSnapshot(initSym));
+  const [chartData, setChartData] = useState(() => peekTimelineKlines(initSym, "15m"));
+  const [loading, setLoading] = useState(() => !peekTimelineKlines(initSym, "15m"));
   const [error, setError] = useState("");
   const requestId = useRef(0);
 
   useEffect(() => {
-    getOverview().then((overview) => {
-      const values = new Set(DEFAULT_SYMBOLS);
-      Object.keys(overview.quotes || {}).forEach((value) => values.add(value));
-      (overview.signals || []).forEach((item) => { if (!isNonTradeSymbol(item.symbol)) values.add(item.symbol); });
+    getSymbols().then((list) => {
+      const values = new Set([...DEFAULT_SYMBOLS, ...(list || [])]);
       setSymbols([...values].sort());
     }).catch(() => {});
   }, []);
 
-  const load = useCallback(async (nextSymbol, nextInterval) => {
+  const load = useCallback(async (nextSymbol, nextInterval, { intervalOnly = false } = {}) => {
     const clean = String(nextSymbol || "").trim();
     if (!clean || isNonTradeSymbol(clean)) return;
     const currentRequest = ++requestId.current;
-    setLoading(true); setError(""); setSymbol(clean); setInput(clean);
+    const cachedSnap = peekTimelineSnapshot(clean);
+    const cachedChart = peekTimelineKlines(clean, nextInterval);
+    setError("");
+    setSymbol(clean);
+    setInput(clean);
+    if (cachedSnap && !intervalOnly) setSnapshot(cachedSnap);
+    if (cachedChart) {
+      setChartData(cachedChart);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      const [nextSnapshot, nextChart] = await Promise.all([getTimelineSnapshot(clean), getTimelineKlines(clean, nextInterval)]);
-      if (currentRequest !== requestId.current) return;
-      setSnapshot(nextSnapshot); setChartData(nextChart);
-      setSymbols((current) => [...new Set([...current, nextSnapshot.symbol || clean])].sort());
+      if (intervalOnly && cachedSnap) {
+        const nextChart = await getTimelineKlines(clean, nextInterval);
+        if (currentRequest !== requestId.current) return;
+        setChartData(nextChart);
+      } else {
+        const [nextSnapshot, nextChart] = await Promise.all([
+          getTimelineSnapshot(clean),
+          getTimelineKlines(clean, nextInterval),
+        ]);
+        if (currentRequest !== requestId.current) return;
+        setSnapshot(nextSnapshot);
+        setChartData(nextChart);
+        setSymbols((current) => [...new Set([...current, nextSnapshot.symbol || clean])].sort());
+      }
     } catch (loadError) {
-      if (currentRequest === requestId.current) { setError(loadError.message); setSnapshot(null); setChartData(null); }
+      if (currentRequest === requestId.current) {
+        setError(loadError.message);
+        if (!intervalOnly) setSnapshot(null);
+        setChartData(null);
+      }
     } finally {
       if (currentRequest === requestId.current) setLoading(false);
     }
@@ -1752,7 +1802,7 @@ function TimelinePage({ initialSymbol, onNavigate }) {
                 key={value}
                 type="button"
                 className={classNames("interval-button", interval === value && "active")}
-                onClick={() => { setInterval(value); load(symbol, value); }}
+                onClick={() => { setInterval(value); load(symbol, value, { intervalOnly: true }); }}
               >
                 {label}
               </button>
@@ -2022,22 +2072,13 @@ export default function App() {
         usernames: route === "dash" && activeKol ? [activeKol] : undefined,
         analyze: false,
         settle: true,
+        background: true,
       });
-      if (res.feed_error && !res.ok) {
-        notify({ tone: "danger", title: "刷新推特失败", detail: res.feed_error });
-      } else if (res.total_fetched === 0 && (res.targets?.length || 0) > 0) {
-        notify({
-          tone: "warning",
-          title: "已连接数据源，但返回 0 条公开推文",
-          detail: "所订阅账号可能已清空、锁推或改名，可在「订阅」页添加活跃 KOL 测试",
-        });
-      } else {
-        notify({
-          tone: res.feed_error ? "warning" : "success",
-          title: "推特刷新完成",
-          detail: `拉取 ${res.total_fetched} 帖 · 新增 ${res.total_new_posts} 帖${res.pending_analyses ? ` · 待解析 ${res.pending_analyses}` : ""}`,
-        });
-      }
+      notify({
+        tone: "info",
+        title: "已触发后台刷新推特",
+        detail: `正在拉取 ${res.targets?.length || 0} 个 KOL，新推文将自动出现`,
+      });
       setRefreshVersion((v) => v + 1);
       refreshHealth();
     } catch (err) {

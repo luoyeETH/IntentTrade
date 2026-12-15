@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Optional
@@ -35,6 +36,8 @@ class MarketDataService:
         self._quotes: dict[str, tuple[float, MarketSnapshot]] = {}
         self._quote_errors: dict[str, str] = {}
         self._binance_miss: dict[str, float] = {}
+        self._quote_inflight: set[str] = set()
+        self._quote_lock = threading.Lock()
         self.fallback_path = settings.data_dir / "sample" / "price_fallback.json"
         self._fallback: dict[str, list[dict]] | None = None
         # Mock Twitter demos should settle against sample OHLC, not live yfinance levels.
@@ -209,6 +212,65 @@ class MarketDataService:
             )
         self._quotes[symbol] = (now, snapshot)
         return snapshot
+
+    def get_snapshot_swr(self, symbol: str) -> MarketSnapshot:
+        """Stale-while-revalidate quote read for low-latency UI endpoints.
+
+        Returns cached memory snapshot immediately when available and refreshes
+        expired quotes asynchronously so dashboard tab switches never stall on
+        external Binance / Yahoo Finance round-trips.
+        """
+        now = time.time()
+        ttl = max(0, self.settings.market.quote_ttl_seconds)
+        cached = self._quotes.get(symbol)
+        if cached:
+            cached_at, snap = cached
+            if now - cached_at >= ttl:
+                self._refresh_quote_async(symbol)
+            return snap
+
+        # Cold memory: serve disk cache instantly if available while refreshing live in bg.
+        disk = self._snapshot_from_disk_cache(symbol)
+        if disk is not None:
+            self._quotes[symbol] = (0.0, disk)
+            self._refresh_quote_async(symbol)
+            return disk
+
+        # Never stall UI HTTP requests on cold external quote lookups; warm in bg.
+        self._refresh_quote_async(symbol)
+        return MarketSnapshot(
+            symbol=symbol,
+            source="loading",
+            is_live=False,
+            stale=True,
+        )
+
+    def _refresh_quote_async(self, symbol: str) -> None:
+        with self._quote_lock:
+            if symbol in self._quote_inflight:
+                return
+            self._quote_inflight.add(symbol)
+
+        def _worker() -> None:
+            try:
+                self.get_current_snapshot(symbol, force=True)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                with self._quote_lock:
+                    self._quote_inflight.discard(symbol)
+
+        threading.Thread(
+            target=_worker,
+            name=f"intent-trade-quote-{symbol[:12]}",
+            daemon=True,
+        ).start()
+
+    def warm_quotes_async(self, symbols: list[str]) -> None:
+        """Pre-warm quotes for known symbols without blocking startup or requests."""
+        for sym in symbols:
+            if sym and sym not in {"UNKNOWN", "N/A"}:
+                self._refresh_quote_async(sym)
 
     def _fetch_binance_quote(self, symbol: str) -> Optional[MarketSnapshot]:
         """Live quote via Binance ticker (crypto) or bStock (*BUSDT for equities)."""

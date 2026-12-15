@@ -329,8 +329,9 @@ a { color: inherit; }
   color: var(--muted);
   font-size: 0.73rem;
   white-space: nowrap;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: background 90ms ease, color 90ms ease, border-color 90ms ease, transform 70ms ease;
 }
+.kol-chip:active, .bar-btn:active, .mini-action:active, .seg-tab:active { transform: scale(0.98); }
 .kol-chip:hover { background: rgba(255, 255, 255, 0.065); color: var(--text); }
 .kol-chip.active {
   border-color: rgba(255, 255, 255, 0.16);
@@ -842,7 +843,8 @@ tbody tr:hover .row-hover-tools { opacity: 1; }
   border-radius: 5px;
   background: var(--surface-soft);
   cursor: pointer;
-  transition: background 120ms ease, box-shadow 120ms ease;
+  contain: content;
+  transition: background 90ms ease, box-shadow 90ms ease;
 }
 .post-item.long { box-shadow: inset 2px 0 0 rgba(61, 214, 140, 0.45); }
 .post-item.short { box-shadow: inset 2px 0 0 rgba(255, 107, 122, 0.45); }
