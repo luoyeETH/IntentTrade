@@ -37,7 +37,10 @@ SYSTEM_PROMPT = """你是专业的交易 KOL 意图结构化引擎。
 你必须完成：
 1) 标的归一：把「大饼/比特币/BTC/闪迪/SNDK…」映射到已知标的库的 canonical symbol。
 2) 新别名学习：若出现库中没有的黑话但能确定对应库内标的，写入 alias_learning。
-3) 方向：long / short / flat / unknown。
+3) 方向：
+   - direction 为主标的（canonical_symbols[0]）的方向：long / short / flat / unknown。
+   - symbol_directions：逐标的映射每个 canonical symbol 各自的方向（例如“多 ant、空比特币”必须输出 {"ANT": "long", "BTC-USD": "short"}）。
+   - 多标的/配对交易（如“多 A 空 B”）严禁把主标的方向套用到反向标的上。
 4) 行为 action：
    - open：开新仓；add：加仓；close：平仓；reduce：减仓；
    - hold：继续持有；watch：观察/等待；unknown：无法判断。
@@ -386,6 +389,7 @@ KOL: @{post.author_username}
 {{
   "mentions": ["原文称呼"],
   "canonical_symbols": ["库内 symbol，如 BTC-USD / SNDK"],
+  "symbol_directions": {{"BTC-USD": "long|short|flat|unknown"}},
   "alias_learning": [
     {{"alias": "大饼", "symbol": "BTC-USD", "confidence": 0.95, "reason": "..."}}
   ],
@@ -408,7 +412,7 @@ KOL: @{post.author_username}
   "field_confidence": {{"symbol": 0.0, "direction": 0.0, "action": 0.0, "entry": 0.0, "stop_loss": 0.0, "take_profit": 0.0}},
   "evidence": {{"action": "原文证据", "entry": "原文证据"}},
   "summary": "一句话摘要",
-  "descriptive_note": "descriptive 时写时间线笔记；structured 可空或补充计划",
+  "descriptive_note": "descriptive 时写时间线笔记（不要带【日期 用户名】前缀，系统会自动添加）；structured 可空或补充计划",
   "plan_text": "后续计划/分批/条件单原文要点",
   "reasoning": "简短推理（含如何识别 entry/SL/TP）"
 }}
@@ -502,6 +506,28 @@ recent_kol_history:
                 symbols.append(r)
 
         direction = _enum_value(Direction, data.get("direction"), Direction.UNKNOWN)
+        symbol_directions: dict[str, Direction] = {}
+        raw_sym_dirs = data.get("symbol_directions") or {}
+        if isinstance(raw_sym_dirs, dict):
+            for raw_k, raw_v in raw_sym_dirs.items():
+                resolved_k = self.ticker_map.resolve(str(raw_k)) or (
+                    str(raw_k).strip().upper()
+                    if str(raw_k).strip().upper() in self.ticker_map.by_symbol
+                    else None
+                )
+                if not resolved_k:
+                    continue
+                parsed_dir = _enum_value(Direction, raw_v, Direction.UNKNOWN)
+                symbol_directions[resolved_k] = parsed_dir
+                if resolved_k not in symbols:
+                    symbols.append(resolved_k)
+        if symbols:
+            primary_sym = symbols[0]
+            primary_dir = symbol_directions.get(primary_sym)
+            if primary_dir is not None and primary_dir != Direction.UNKNOWN:
+                direction = primary_dir
+            elif direction != Direction.UNKNOWN:
+                symbol_directions[primary_sym] = direction
         action = _enum_value(IntentAction, data.get("action"), IntentAction.UNKNOWN)
         position_state = _enum_value(
             PositionState, data.get("position_state"), PositionState.UNKNOWN
@@ -632,6 +658,7 @@ recent_kol_history:
             analysis_text=text,
             mentioned_tickers=mentions,
             canonical_symbols=symbols,
+            symbol_directions=symbol_directions,
             direction=direction,
             action=action,
             position_state=position_state,
@@ -702,11 +729,12 @@ recent_kol_history:
 {json.dumps(classification or {}, ensure_ascii=False)}
 
 只输出一个 JSON 对象，字段必须为：
-mentions, canonical_symbols, alias_learning, direction, action, position_state,
-entry_mode, signal_type, entry_price, entry_price_low, entry_price_high,
-trigger_price, stop_loss, take_profit, take_profit_levels, entry_condition,
-time_horizon, validity_hours, confidence, field_confidence, evidence, summary,
-descriptive_note, plan_text, reasoning。
+mentions, canonical_symbols, symbol_directions, alias_learning, direction, action,
+position_state, entry_mode, signal_type, entry_price, entry_price_low,
+entry_price_high, trigger_price, stop_loss, take_profit, take_profit_levels,
+entry_condition, time_horizon, validity_hours, confidence, field_confidence,
+evidence, summary, descriptive_note, plan_text, reasoning。
+（多标的帖子务必在 symbol_directions 中分别为每个 canonical symbol 标注方向；descriptive_note 不要手写【日期 用户名】前缀。）
 
 若 recent_kol_history 非空，还必须输出：
 memory_relation（independent|continues|adjusts|confirms_entry|cancels|exits|reverses|uncertain）、

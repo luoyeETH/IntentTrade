@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import re
 import time
 from typing import Any, Optional
 
@@ -35,6 +36,37 @@ from intent_trade.twitter.client import (
 )
 
 console = Console()
+
+
+_EMBEDDED_NOTE_HEADER_RE = re.compile(
+    r"^\s*【\s*\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\s+[^】]{1,80}】\s*[:：]?\s*"
+)
+_FULL_NOTE_WRAP_RE = re.compile(
+    r"^\s*【\s*\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s+[^:：】]{1,80}[:：]\s*(.*)\s*】\s*$",
+    re.DOTALL,
+)
+_BULLISH_CUE_RE = re.compile(r"(?:做多|看多|看涨|开多|加多|多头|抄底|买入|(?<![a-zA-Z])long(?![a-zA-Z])|多\s*[A-Za-z0-9\u4e00-\u9fff])", re.IGNORECASE)
+_BEARISH_CUE_RE = re.compile(r"(?:做空|看空|看跌|开空|加空|空头|做淡|(?<![a-zA-Z])short(?![a-zA-Z])|空\s*[A-Za-z0-9\u4e00-\u9fff])", re.IGNORECASE)
+
+
+def _strip_embedded_note_prefix(text: str) -> str:
+    """Remove redundant leading 【YYYY-MM-DD HH:MM author】 wrappers from LLM notes."""
+    out = (text or "").strip()
+    for _ in range(3):
+        full = _FULL_NOTE_WRAP_RE.match(out)
+        if full:
+            out = full.group(1).strip()
+            continue
+        head = _EMBEDDED_NOTE_HEADER_RE.match(out)
+        if head:
+            out = out[head.end() :].strip()
+            continue
+        break
+    return out
+
+
+def _has_opposing_direction_cues(text: str) -> bool:
+    return bool(_BULLISH_CUE_RE.search(text or "") and _BEARISH_CUE_RE.search(text or ""))
 
 
 class Pipeline:
@@ -667,8 +699,21 @@ class Pipeline:
             )
             # One structured primary symbol per post (avoid multi-symbol level reuse)
             primary_symbols = symbols[:1] if structured_ok else []
+            mixed_direction_text = len(symbols) > 1 and _has_opposing_direction_cues(
+                a.raw_text or a.analysis_text
+            )
+            sym_dir_map = getattr(a, "symbol_directions", None) or {}
 
             for sym in symbols:
+                sym_direction = sym_dir_map.get(sym)
+                if sym_direction is None:
+                    if sym == symbols[0] or not mixed_direction_text:
+                        sym_direction = a.direction
+                    else:
+                        # Multi-leg post with opposing cues (e.g. 多A空B) and no explicit
+                        # per-symbol direction for secondary leg: never copy primary direction.
+                        sym_direction = Direction.UNKNOWN
+
                 if structured_ok and sym in primary_symbols:
                     signal_time = self._post_time(a.post_id) or a.analyzed_at
                     ttl_hours = a.validity_hours
@@ -683,7 +728,7 @@ class Pipeline:
                         post_id=a.post_id,
                         kol_username=a.kol_username,
                         symbol=sym,
-                        direction=a.direction,
+                        direction=sym_direction,
                         action=a.action,
                         position_state=a.position_state,
                         entry_mode=a.entry_mode,
@@ -709,7 +754,8 @@ class Pipeline:
                     self.storage.insert_signal(sig)
                     signals.append(sig)
                 else:
-                    content = a.descriptive_note or a.summary or a.raw_text
+                    raw_note_body = a.descriptive_note or a.summary or a.raw_text
+                    content = _strip_embedded_note_prefix(raw_note_body) or raw_note_body
                     # format like: 【2026-7-18 23:00 KOL_NAME: ...】
                     ts = self._post_time(a.post_id) or a.analyzed_at
                     stamp = (
@@ -724,7 +770,7 @@ class Pipeline:
                         post_id=a.post_id,
                         note_time=ts,
                         content=formatted,
-                        direction_hint=a.direction,
+                        direction_hint=sym_direction,
                         confidence=a.confidence,
                         tags=[
                             a.signal_type.value,

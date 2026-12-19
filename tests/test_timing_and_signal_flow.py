@@ -1003,6 +1003,80 @@ def test_paper_broker_fills_only_after_limit_trigger() -> None:
         assert storage.list_signals()[0].executed is True
 
 
+def test_pair_trade_persists_per_symbol_opposing_directions_and_strips_duplicate_prefix(
+    tmp_path: Path,
+) -> None:
+    pipe = Pipeline(
+        Settings(
+            app=AppConfig(db_path=str(tmp_path / "pair.db")),
+            twitter=TwitterConfig(source="mock", auto_poll=False),
+            analysis=AnalysisConfig(mode="llm", agent_tools_enabled=False),
+        )
+    )
+    now = _now()
+    post = SocialPost(
+        id="pair-1",
+        author_username="xy_xtony",
+        text="多闪迪，空比特币 输不了，4W不是比特币的底，这次的底是0。",
+        created_at=now,
+    )
+    pipe.storage.upsert_post(post)
+
+    # 1. Explicit symbol_directions from LLM gives SNDK=long and BTC-USD=short
+    analysis = pipe.analyzer._analyze_llm(
+        post,
+        data_override={
+            "mentions": ["闪迪", "比特币"],
+            "canonical_symbols": ["SNDK", "BTC-USD"],
+            "symbol_directions": {"闪迪": "long", "比特币": "short"},
+            "direction": "long",
+            "action": "hold",
+            "position_state": "entered",
+            "entry_mode": "unknown",
+            "signal_type": "descriptive",
+            "confidence": 0.7,
+            "summary": "多闪迪、空比特币双腿观点",
+            "descriptive_note": "【2026-12-18 20:53 xy_xtony】多闪迪 + 空比特币双腿观点",
+        },
+    )
+    assert analysis.symbol_directions == {
+        "SNDK": Direction.LONG,
+        "BTC-USD": Direction.SHORT,
+    }
+    _, notes = pipe.persist_analyses([analysis])
+    by_sym = {n.symbol: n for n in notes}
+    assert by_sym["SNDK"].direction_hint == Direction.LONG
+    assert by_sym["BTC-USD"].direction_hint == Direction.SHORT
+    # No double 【YYYY-MM-DD HH:MM author】 wrapper
+    assert by_sym["BTC-USD"].content.count("【") == 1
+
+    # 2. Defensive guard: if LLM omits symbol_directions on a mixed-direction post,
+    #    secondary leg must NOT inherit the primary leg's direction.
+    post2 = SocialPost(
+        id="pair-2",
+        author_username="xy_xtony",
+        text="多闪迪，空比特币",
+        created_at=now,
+    )
+    pipe.storage.upsert_post(post2)
+    analysis2 = pipe.analyzer._analyze_llm(
+        post2,
+        data_override={
+            "mentions": ["闪迪", "比特币"],
+            "canonical_symbols": ["SNDK", "BTC-USD"],
+            "direction": "long",
+            "action": "hold",
+            "signal_type": "descriptive",
+            "confidence": 0.6,
+            "summary": "双腿观点",
+        },
+    )
+    _, notes2 = pipe.persist_analyses([analysis2])
+    by_sym2 = {n.symbol: n for n in notes2}
+    assert by_sym2["SNDK"].direction_hint == Direction.LONG
+    assert by_sym2["BTC-USD"].direction_hint == Direction.UNKNOWN
+
+
 if __name__ == "__main__":
     test_fallback_extracts_entry_without_using_stop_price()
     test_display_time_uses_beijing_for_utc_storage()

@@ -231,6 +231,9 @@ _NOTE_PREFIX = re.compile(
     r"^【\d{4}-\d{1,2}-\d{1,2} \d{2}:\d{2} ([^:：]+)[:：] (.*)】$",
     re.DOTALL,
 )
+_INNER_NOTE_HEADER = re.compile(
+    r"^\s*【\s*\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\s+[^】]{1,80}】\s*[:：]?\s*"
+)
 
 
 def _display_note_content(
@@ -242,6 +245,7 @@ def _display_note_content(
     if not match:
         return content
     author, body = match.groups()
+    body = _INNER_NOTE_HEADER.sub("", body or "").strip() or body
     stamp = format_display_time(note_time, timezone_name)
     return f"【{stamp} {author}: {body}】"
 

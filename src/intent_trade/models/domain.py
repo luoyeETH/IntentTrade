@@ -140,6 +140,7 @@ class IntentAnalysis(BaseModel):
     analysis_text: str = ""
     mentioned_tickers: list[str] = Field(default_factory=list)
     canonical_symbols: list[str] = Field(default_factory=list)
+    symbol_directions: dict[str, Direction] = Field(default_factory=dict)
     direction: Direction = Direction.UNKNOWN
     action: IntentAction = IntentAction.UNKNOWN
     position_state: PositionState = PositionState.UNKNOWN
