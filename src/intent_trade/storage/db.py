@@ -1119,6 +1119,31 @@ class Storage:
                     _entry(kol)["pending_count"] += 1
         return out
 
+    def post_has_executed_outputs(self, post_id: str) -> bool:
+        """Return True when a post already produced an executed signal or paper trade."""
+        with self.engine.begin() as conn:
+            existing_signals = (
+                conn.execute(
+                    select(signals_t.c.id, signals_t.c.executed).where(
+                        signals_t.c.post_id == post_id
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            if any(row["executed"] for row in existing_signals):
+                return True
+            sig_ids = [row["id"] for row in existing_signals]
+            if sig_ids:
+                linked_trade = conn.scalar(
+                    select(trades_t.c.id)
+                    .where(trades_t.c.signal_id.in_(sig_ids))
+                    .limit(1)
+                )
+                if linked_trade is not None:
+                    return True
+        return False
+
     def clear_unexecuted_post_outputs(self, post_id: str) -> bool:
         """Delete notes & non-executed signals for a post before re-analysis.
 

@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urljoin
 
 import httpx
@@ -236,16 +238,77 @@ def bstock_pair_candidates(symbol: str, yfinance_symbol: str | None = None) -> l
 
     pairs: list[str] = []
     for root in roots:
-        # strip trailing B if user already passed SNDKB
-        base = root[:-1] if root.endswith("B") and len(root) > 2 else root
-        for candidate in (
-            f"{base}BUSDT",  # SNDK → SNDKBUSDT
-            f"{root}USDT",  # if root already SNDKB
-            f"{base}BUSD",
-        ):
+        if root.endswith("B") and len(root) > 2:
+            # Already carries the bStock 'B' suffix (e.g. SNDKB / ANTB).
+            base = root[:-1]
+            candidates = (f"{root}USDT", f"{base}BUSDT", f"{base}BUSD")
+        else:
+            # Never emit bare {root}USDT on Spot — that can collide with old or
+            # delisted crypto pairs (e.g. ANTUSDT Aragon at $7 vs ANTBUSDT ~$154).
+            candidates = (f"{root}BUSDT", f"{root}BUSD")
+        for candidate in candidates:
             if candidate not in pairs:
                 pairs.append(candidate)
     return pairs
+
+
+_BINANCE_QUERY_NOISE_RE = re.compile(
+    r"(?:币安|binance|永续合约|永续|合约|期货|现货|美股|股票|股指|代币化|"
+    r"perpetual|perp|futures?|contract|bstock|tradfi|spot|usdm|usd-m)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_binance_query(query: str) -> list[str]:
+    """Extract clean symbol/root tokens from natural text like '币安ant合约' or 'ANTUSDT'."""
+    raw = str(query or "").strip()
+    if not raw:
+        return []
+    cleaned = _BINANCE_QUERY_NOISE_RE.sub(" ", raw)
+    cleaned = re.sub(r"[$#@/\\,:;()（）【】\[\]]+", " ", cleaned)
+    tokens: list[str] = []
+
+    def _add(tok: str) -> None:
+        t = re.sub(r"[^A-Z0-9]", "", tok.upper())
+        if t and t not in tokens:
+            tokens.append(t)
+
+    # Full collapsed alphanumeric token first (handles e.g. "ANT/USDT" -> "ANTUSDT")
+    collapsed = re.sub(r"[^A-Za-z0-9]", "", cleaned).upper()
+    if 1 <= len(collapsed) <= 24:
+        _add(collapsed)
+    for part in re.split(r"\s+", cleaned):
+        part_clean = re.sub(r"[^A-Za-z0-9]", "", part).upper()
+        if 1 <= len(part_clean) <= 24:
+            _add(part_clean)
+
+    expanded: list[str] = []
+    for tok in tokens:
+        if tok not in expanded:
+            expanded.append(tok)
+        for suffix in ("BUSDT", "USDT", "USDC", "BUSD", "USD"):
+            if tok.endswith(suffix) and len(tok) > len(suffix):
+                root = tok[: -len(suffix)]
+                if root and root not in expanded:
+                    expanded.append(root)
+    return expanded
+
+
+def _fapi_asset_class_and_canonical(
+    base_asset: str,
+    contract_type: str,
+    underlying_type: str,
+) -> tuple[str, str]:
+    base = str(base_asset or "").strip().upper()
+    ctype = str(contract_type or "").strip().upper()
+    utype = str(underlying_type or "").strip().upper()
+    if utype in {"EQUITY", "KR_EQUITY", "HK_EQUITY", "TW_EQUITY", "PREMARKET"}:
+        return "equity", base
+    if utype in {"COMMODITY", "FX"} or (
+        ctype == "TRADIFI_PERPETUAL" and utype not in {"COIN", ""}
+    ):
+        return "other", base
+    return "crypto", f"{base}-USD"
 
 def _coerce_ts_ms(ms: int | float | str) -> datetime:
     return _utc_from_ts(int(ms) / 1000.0)
@@ -278,6 +341,7 @@ class KlineProvider:
         self,
         *,
         binance_base_url: str = "https://data-api.binance.vision",
+        binance_futures_base_url: str = "https://fapi.binance.com",
         okx_base_url: str = "https://www.okx.com",
         timeout: float = 12.0,
         cache_ttl_seconds: int = 30,
@@ -286,6 +350,7 @@ class KlineProvider:
         use_proxy_for_okx: bool = False,
     ) -> None:
         self.binance_base_url = binance_base_url.rstrip("/") + "/"
+        self.binance_futures_base_url = binance_futures_base_url.rstrip("/") + "/"
         self.okx_base_url = okx_base_url.rstrip("/") + "/"
         self.timeout = timeout
         self.cache_ttl_seconds = max(0, cache_ttl_seconds)
@@ -294,6 +359,9 @@ class KlineProvider:
         # OKX is usually reachable direct; proxy only if explicitly enabled or forced.
         self.use_proxy_for_okx = use_proxy_for_okx
         self._mem: dict[str, tuple[float, KlineResult]] = {}
+        self._fapi_catalog_cache: Optional[tuple[float, list[dict[str, Any]]]] = None
+        self._spot_status_cache: dict[str, tuple[float, Optional[str]]] = {}
+        self._meta_lock = threading.Lock()
         if self.proxy:
             log.info(
                 "kline HTTP proxy enabled: %s (binance base %s)",
@@ -307,6 +375,295 @@ class KlineProvider:
             kwargs["proxy"] = self.proxy
         return httpx.Client(**kwargs)
 
+    def _get_json_binance(
+        self,
+        url: str,
+        params: Optional[dict[str, Any]] = None,
+        *,
+        prefer_direct: bool = False,
+    ) -> Optional[Any]:
+        if self.proxy:
+            attempts: list[bool] = [False, True] if prefer_direct else [True, False]
+        else:
+            attempts = [False]
+        for via_proxy in attempts:
+            try:
+                with self._client(via_proxy=via_proxy) as client:
+                    r = client.get(url, params=params)
+                if r.status_code == 400:
+                    return None
+                if r.status_code == 451:
+                    continue
+                r.raise_for_status()
+                return r.json()
+            except Exception:
+                continue
+        return None
+
+    def get_binance_spot_status(self, pair: str) -> Optional[str]:
+        """Return Spot trading status ('TRADING', 'BREAK', 'NOT_FOUND', or None on error)."""
+        psym = str(pair or "").strip().upper()
+        if not psym:
+            return None
+        now = time.time()
+        with self._meta_lock:
+            cached = self._spot_status_cache.get(psym)
+            if cached and (now - cached[0]) < 3600:
+                return cached[1]
+        url = urljoin(self.binance_base_url, "api/v3/exchangeInfo")
+        attempts: list[bool] = [True, False] if self.proxy else [False]
+        status: Optional[str] = None
+        for via_proxy in attempts:
+            try:
+                with self._client(via_proxy=via_proxy) as client:
+                    r = client.get(url, params={"symbol": psym})
+                if r.status_code == 400:
+                    status = "NOT_FOUND"
+                    break
+                if r.status_code == 451:
+                    continue
+                r.raise_for_status()
+                body = r.json()
+                symbols = body.get("symbols") or []
+                status = str(symbols[0].get("status") or "UNKNOWN").upper() if symbols else "NOT_FOUND"
+                break
+            except Exception:
+                continue
+        if status is not None:
+            with self._meta_lock:
+                self._spot_status_cache[psym] = (now, status)
+        return status
+
+    def is_binance_spot_trading(self, pair: str) -> Optional[bool]:
+        status = self.get_binance_spot_status(pair)
+        if status is None:
+            return None
+        return status == "TRADING"
+
+    def get_binance_futures_catalog(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Return cached Binance USD-M Futures contract catalog (crypto + TradFi equities)."""
+        now = time.time()
+        with self._meta_lock:
+            if not force and self._fapi_catalog_cache is not None:
+                ts, rows = self._fapi_catalog_cache
+                if now - ts < 1800:
+                    return rows
+        url = urljoin(self.binance_futures_base_url, "fapi/v1/exchangeInfo")
+        body = self._get_json_binance(url, prefer_direct=True)
+        if not isinstance(body, dict):
+            return []
+        catalog: list[dict[str, Any]] = []
+        for row in body.get("symbols") or []:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            base = str(row.get("baseAsset") or "").strip().upper()
+            quote = str(row.get("quoteAsset") or "").strip().upper()
+            status = str(row.get("status") or "").strip().upper()
+            contract_type = str(row.get("contractType") or "").strip().upper()
+            underlying_type = str(row.get("underlyingType") or "").strip().upper()
+            sub_types = [str(x) for x in (row.get("underlyingSubType") or []) if x]
+            if not sym or not base:
+                continue
+            asset_class, canonical = _fapi_asset_class_and_canonical(
+                base, contract_type, underlying_type
+            )
+            catalog.append(
+                {
+                    "symbol": sym,
+                    "pair": str(row.get("pair") or sym).strip().upper(),
+                    "base_asset": base,
+                    "quote_asset": quote,
+                    "status": status,
+                    "contract_type": contract_type,
+                    "underlying_type": underlying_type,
+                    "underlying_sub_type": sub_types,
+                    "asset_class": asset_class,
+                    "canonical_symbol": canonical,
+                }
+            )
+        with self._meta_lock:
+            self._fapi_catalog_cache = (now, catalog)
+        return catalog
+
+    def search_binance_futures(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Search Binance USD-M Futures contracts by contract symbol, base asset, or CN/EN phrase."""
+        tokens = _normalize_binance_query(query)
+        if not tokens:
+            return []
+        catalog = self.get_binance_futures_catalog()
+        if not catalog:
+            return []
+        scored: list[tuple[tuple[int, int, int, str], dict[str, Any]]] = []
+        seen_symbols: set[str] = set()
+        for item in catalog:
+            sym = item["symbol"]
+            base = item["base_asset"]
+            status = item["status"]
+            quote = item["quote_asset"]
+            best_tier: Optional[int] = None
+            for idx, tok in enumerate(tokens):
+                if sym == tok:
+                    tier = 0 if idx == 0 else 1
+                elif base == tok:
+                    tier = 1 if idx == 0 else 2
+                elif len(tok) >= 3 and (base.startswith(tok) or sym.startswith(tok)):
+                    tier = 3
+                elif len(tok) >= 4 and (tok in base or tok in sym):
+                    tier = 4
+                else:
+                    continue
+                if best_tier is None or tier < best_tier:
+                    best_tier = tier
+            if best_tier is None or sym in seen_symbols:
+                continue
+            seen_symbols.add(sym)
+            status_rank = 0 if status == "TRADING" else 1 if status == "PENDING_TRADING" else 2
+            quote_rank = 0 if quote == "USDT" else 1 if quote == "USDC" else 2
+            scored.append(((best_tier, status_rank, quote_rank, sym), item))
+        scored.sort(key=lambda pair: pair[0])
+        return [item for _, item in scored[: max(1, limit)]]
+
+    def resolve_binance_futures_contract(
+        self,
+        symbol: str,
+        *,
+        asset_class: str | None = None,
+    ) -> Optional[dict[str, Any]]:
+        """Resolve a canonical symbol or contract ticker to an active Binance USD-M contract."""
+        raw = str(symbol or "").strip().upper().replace("/", "").replace("-", "")
+        if not raw:
+            return None
+        catalog = self.get_binance_futures_catalog()
+        if not catalog:
+            return None
+        kind = (asset_class or "").strip().lower()
+        want_crypto = kind == "crypto" or str(symbol).strip().upper().endswith(("-USD", "-USDT"))
+        want_equity = kind in {"equity", "etf", "stock"}
+        base_candidates: list[str] = []
+        if raw.endswith("BUSDT") and len(raw) > 5:
+            base_candidates.append(raw[:-5])
+        if raw.endswith("USDT") and len(raw) > 4:
+            base_candidates.append(raw[:-4])
+        if raw.endswith("USDC") and len(raw) > 4:
+            base_candidates.append(raw[:-4])
+        if raw.endswith("USD") and len(raw) > 3 and raw != "USD":
+            base_candidates.append(raw[:-3])
+        if raw not in base_candidates:
+            base_candidates.append(raw)
+
+        matches: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+        for item in catalog:
+            if item["status"] != "TRADING":
+                continue
+            sym = item["symbol"]
+            base = item["base_asset"]
+            utype = item["underlying_type"]
+            ctype = item["contract_type"]
+            is_coin = utype == "COIN" or (ctype == "PERPETUAL" and utype not in {"EQUITY", "KR_EQUITY", "HK_EQUITY", "TW_EQUITY", "PREMARKET", "COMMODITY", "FX"})
+            if want_crypto and not is_coin and sym != raw:
+                continue
+            if want_equity and is_coin and sym != raw:
+                continue
+            if sym == raw:
+                match_rank = 0
+            elif base in base_candidates:
+                match_rank = 1
+            else:
+                continue
+            class_rank = 0
+            if want_equity and utype in {"EQUITY", "KR_EQUITY", "HK_EQUITY", "TW_EQUITY", "PREMARKET"}:
+                class_rank = 0
+            elif want_crypto and is_coin:
+                class_rank = 0
+            elif want_equity or want_crypto:
+                class_rank = 1
+            quote_rank = 0 if item["quote_asset"] == "USDT" else 1 if item["quote_asset"] == "USDC" else 2
+            ctype_rank = 0 if ctype in {"PERPETUAL", "TRADIFI_PERPETUAL"} else 1
+            matches.append(((match_rank, class_rank, quote_rank, ctype_rank), item))
+        if not matches:
+            return None
+        matches.sort(key=lambda pair: pair[0])
+        return matches[0][1]
+
+    def get_binance_futures_info(
+        self,
+        symbol: str,
+        *,
+        asset_class: str | None = None,
+        funding_limit: int = 12,
+    ) -> Optional[dict[str, Any]]:
+        """Fetch live mark/index price and funding-rate history for a Binance USD-M contract."""
+        contract = self.resolve_binance_futures_contract(symbol, asset_class=asset_class)
+        if not contract:
+            return None
+        fsym = contract["symbol"]
+        prem_url = urljoin(self.binance_futures_base_url, "fapi/v1/premiumIndex")
+        prem = self._get_json_binance(prem_url, params={"symbol": fsym}, prefer_direct=True)
+        if not isinstance(prem, dict) or not prem.get("symbol"):
+            return None
+
+        def _f(val: Any) -> Optional[float]:
+            try:
+                return float(val) if val not in (None, "") else None
+            except (TypeError, ValueError):
+                return None
+
+        mark_price = _f(prem.get("markPrice"))
+        index_price = _f(prem.get("indexPrice"))
+        last_funding = _f(prem.get("lastFundingRate"))
+        ts_ms = prem.get("time")
+        next_ms = prem.get("nextFundingTime")
+        history: list[dict[str, Any]] = []
+        if funding_limit > 0:
+            fr_url = urljoin(self.binance_futures_base_url, "fapi/v1/fundingRate")
+            fr_rows = self._get_json_binance(
+                fr_url,
+                params={"symbol": fsym, "limit": str(max(1, min(int(funding_limit), 50)))},
+                prefer_direct=True,
+            )
+            if isinstance(fr_rows, list):
+                for row in fr_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    rate = _f(row.get("fundingRate"))
+                    ft = row.get("fundingTime")
+                    history.append(
+                        {
+                            "funding_time": (
+                                _coerce_ts_ms(ft).isoformat() + "Z" if ft else None
+                            ),
+                            "funding_rate": rate,
+                            "funding_rate_pct": (
+                                round(rate * 100.0, 6) if rate is not None else None
+                            ),
+                            "mark_price": _f(row.get("markPrice")),
+                        }
+                    )
+        return {
+            "futures_symbol": fsym,
+            "canonical_symbol": contract["canonical_symbol"],
+            "base_asset": contract["base_asset"],
+            "quote_asset": contract["quote_asset"],
+            "status": contract["status"],
+            "contract_type": contract["contract_type"],
+            "underlying_type": contract["underlying_type"],
+            "underlying_sub_type": contract["underlying_sub_type"],
+            "asset_class": contract["asset_class"],
+            "mark_price": mark_price,
+            "index_price": index_price,
+            "last_funding_rate": last_funding,
+            "last_funding_rate_pct": (
+                round(last_funding * 100.0, 6) if last_funding is not None else None
+            ),
+            "next_funding_time": (
+                _coerce_ts_ms(next_ms).isoformat() + "Z" if next_ms else None
+            ),
+            "timestamp": _coerce_ts_ms(ts_ms).isoformat() + "Z" if ts_ms else None,
+            "recent_funding_rates": history,
+            "source": "binance_futures",
+        }
+
     def get_last_price(
         self,
         symbol: str,
@@ -314,23 +671,24 @@ class KlineProvider:
         asset_class: str | None = None,
         yfinance_symbol: str | None = None,
     ) -> tuple[Optional[float], str, str]:
-        """Return (price, provider_symbol, source_tag) via Binance ticker.
+        """Return (price, provider_symbol, source_tag) via Binance Spot/bStock or Futures.
 
-        Crypto → BASEUSDT; equities → bStock ``TICKERBUSDT``. Empty on miss.
+        Crypto → Spot BASEUSDT/BASEUSDC (active TRADING only) → USD-M Futures.
+        Equities → bStock TICKERBUSDT (active TRADING only) → USD-M TradFi Futures.
+        Other → USD-M TradFi Futures if an active contract matches.
         """
 
         crypto = is_crypto_symbol(symbol, asset_class)
+        equity = (not crypto) and is_equity_like(symbol, asset_class)
         pairs: list[str] = []
         source_tag = "binance"
         if crypto:
             base = crypto_base_from_canonical(symbol)
             if base:
-                pairs = [f"{base}USDT"]
-        elif is_equity_like(symbol, asset_class):
+                pairs = [f"{base}USDT", f"{base}USDC"]
+        elif equity:
             pairs = bstock_pair_candidates(symbol, yfinance_symbol)
             source_tag = "binance_bstock"
-        if not pairs:
-            return None, "", ""
 
         url = urljoin(self.binance_base_url, "api/v3/ticker/price")
         attempts: list[bool] = [True, False] if self.proxy else [False]
@@ -347,9 +705,30 @@ class KlineProvider:
                     body = r.json()
                     price = float(body.get("price"))
                     if price > 0:
+                        if self.is_binance_spot_trading(psym) is False:
+                            break  # delisted / BREAK spot pair (e.g. old ANTUSDT)
                         return price, psym, source_tag
                 except Exception:
                     continue
+
+        # Fall back to active Binance USD-M Futures (crypto perp or TradFi stock/commodity perp).
+        contract = self.resolve_binance_futures_contract(
+            symbol,
+            asset_class=("crypto" if crypto else "equity" if equity else asset_class),
+        )
+        if contract:
+            fsym = contract["symbol"]
+            fapi_url = urljoin(self.binance_futures_base_url, "fapi/v1/ticker/price")
+            body = self._get_json_binance(
+                fapi_url, params={"symbol": fsym}, prefer_direct=True
+            )
+            if isinstance(body, dict) and body.get("price") not in (None, ""):
+                try:
+                    price = float(body["price"])
+                    if price > 0:
+                        return price, fsym, "binance_futures"
+                except (TypeError, ValueError):
+                    pass
         return None, "", ""
 
     def get_klines(
@@ -404,9 +783,12 @@ class KlineProvider:
                 try:
                     if name == "binance":
                         base = crypto_base_from_canonical(symbol)
-                        pairs = [f"{base}USDT"] if base else []
+                        pairs = [f"{base}USDT", f"{base}USDC"] if base else []
+                        active_pairs = [
+                            p for p in pairs if self.is_binance_spot_trading(p) is not False
+                        ]
                         bars, psym = self._binance_pairs(
-                            symbol, interval, limit, pairs
+                            symbol, interval, limit, active_pairs
                         )
                         if bars:
                             return KlineResult(
@@ -415,6 +797,18 @@ class KlineProvider:
                                 bars=bars[-limit:],
                                 source="binance",
                                 provider_symbol=psym,
+                                is_live=True,
+                            )
+                        fbars, fpsym = self._binance_futures_klines(
+                            symbol, interval, limit, asset_class="crypto"
+                        )
+                        if fbars:
+                            return KlineResult(
+                                symbol=symbol,
+                                interval=interval,
+                                bars=fbars[-limit:],
+                                source="binance_futures",
+                                provider_symbol=fpsym,
                                 is_live=True,
                             )
                     elif name == "okx":
@@ -483,6 +877,21 @@ class KlineProvider:
                     )
             except Exception as exc:
                 errors.append(f"yfinance: {exc}"[:200])
+            try:
+                fbars, fpsym = self._binance_futures_klines(
+                    symbol, interval, limit, asset_class="equity"
+                )
+                if fbars:
+                    return KlineResult(
+                        symbol=symbol,
+                        interval=interval,
+                        bars=fbars[-limit:],
+                        source="binance_futures",
+                        provider_symbol=fpsym,
+                        is_live=True,
+                    )
+            except Exception as exc:
+                errors.append(f"binance_futures: {exc}"[:200])
         else:
             try:
                 bars, psym = self._yfinance(
@@ -502,6 +911,21 @@ class KlineProvider:
                     )
             except Exception as exc:
                 errors.append(f"yfinance: {exc}"[:200])
+            try:
+                fbars, fpsym = self._binance_futures_klines(
+                    symbol, interval, limit, asset_class=asset_class
+                )
+                if fbars:
+                    return KlineResult(
+                        symbol=symbol,
+                        interval=interval,
+                        bars=fbars[-limit:],
+                        source="binance_futures",
+                        provider_symbol=fpsym,
+                        is_live=True,
+                    )
+            except Exception as exc:
+                errors.append(f"binance_futures: {exc}"[:200])
 
         return KlineResult(
             symbol=symbol,
@@ -583,6 +1007,49 @@ class KlineProvider:
         if last_err:
             raise last_err
         return [], ""
+
+    def _binance_futures_klines(
+        self,
+        symbol: str,
+        interval: str,
+        limit: int,
+        *,
+        asset_class: str | None = None,
+    ) -> tuple[list[MarketBar], str]:
+        """Fetch OHLCV candles from Binance USD-M Futures (crypto or TradFi perpetual)."""
+        contract = self.resolve_binance_futures_contract(
+            symbol, asset_class=asset_class
+        )
+        if not contract:
+            return [], ""
+        fsym = contract["symbol"]
+        url = urljoin(self.binance_futures_base_url, "fapi/v1/klines")
+        data = self._get_json_binance(
+            url,
+            params={
+                "symbol": fsym,
+                "interval": BINANCE_INTERVAL[interval],
+                "limit": str(limit),
+            },
+            prefer_direct=True,
+        )
+        if not isinstance(data, list) or not data:
+            return [], ""
+        bars: list[MarketBar] = []
+        for row in data:
+            bars.append(
+                _bar(
+                    symbol,
+                    _coerce_ts_ms(row[0]),
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                )
+            )
+        bars.sort(key=lambda b: b.ts)
+        return bars, fsym
 
     def _binance(
         self, symbol: str, interval: str, limit: int

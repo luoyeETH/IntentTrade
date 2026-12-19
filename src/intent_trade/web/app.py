@@ -318,7 +318,7 @@ def health() -> dict[str, Any]:
             getattr(s.twitter, "auto_poll_max_analyze", 1) or 1
         ),
         "auto_poll_agent_tools": bool(
-            getattr(s.twitter, "auto_poll_agent_tools", False)
+            getattr(s.twitter, "auto_poll_agent_tools", True)
         ),
         "poller": poll,
         "analysis_mode": s.analysis.mode,
@@ -858,8 +858,7 @@ def api_analyze_post(
         raise HTTPException(status_code=404, detail=f"未找到推文 {post_id}")
 
     if force:
-        cleared = pipe.storage.clear_unexecuted_post_outputs(post_id)
-        if not cleared:
+        if pipe.storage.post_has_executed_outputs(post_id):
             raise HTTPException(
                 status_code=409,
                 detail="该推文已产生模拟成交记录，为保障成交账本一致性不允许覆盖重析",
@@ -888,6 +887,11 @@ def api_analyze_post(
             "error": str(exc),
         }
 
+    if force and not pipe.storage.clear_unexecuted_post_outputs(post_id):
+        raise HTTPException(
+            status_code=409,
+            detail="该推文已产生模拟成交记录，为保障成交账本一致性不允许覆盖重析",
+        )
     pipe.storage.save_analysis(
         post.id, post.author_username, _model_payload(analysis, timezone_name)
     )

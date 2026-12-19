@@ -119,3 +119,65 @@ def test_tool_budget_forces_a_final_tool_free_response(monkeypatch) -> None:
     assert len(trace) == 1
     assert "tools" not in calls[-1]
     assert "工具调用预算已用完" in calls[-1]["system"]
+
+
+def test_anthropic_tool_loop_supports_multimodal_user_blocks(monkeypatch) -> None:
+    calls = []
+    responses = [
+        SimpleNamespace(
+            content=[
+                {
+                    "type": "tool_use",
+                    "id": "tool-mm-1",
+                    "name": "search_instruments",
+                    "input": {"query": "ANTUSDT"},
+                }
+            ]
+        ),
+        SimpleNamespace(
+            content=[
+                {
+                    "type": "text",
+                    "text": '{"canonical_symbols":["ANT"],"summary":"verified"}',
+                }
+            ]
+        ),
+    ]
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return responses.pop(0)
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            self.messages = FakeMessages()
+
+    monkeypatch.setenv("INTENT_TRADE_LLM_KEY", "test-key")
+    monkeypatch.setitem(
+        sys.modules,
+        "anthropic",
+        SimpleNamespace(Anthropic=FakeAnthropic),
+    )
+    mm_content = [
+        {"type": "text", "text": "analyze ANTUSDT screenshot"},
+        {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/jpeg", "data": "abc"},
+        },
+    ]
+    data, trace = chat_json_agent(
+        "system",
+        mm_content,
+        tools=[
+            {
+                "name": "search_instruments",
+                "description": "search",
+                "input_schema": {"type": "object"},
+            }
+        ],
+        execute_tool=lambda name, args: {"ok": True, "symbol": "ANT"},
+    )
+    assert data == {"canonical_symbols": ["ANT"], "summary": "verified"}
+    assert len(trace) == 1
+    assert calls[0]["messages"][0]["content"] == mm_content

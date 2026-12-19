@@ -57,6 +57,7 @@ class Pipeline:
             self.settings,
             yf_symbol_map=self.ticker_map.yfinance_map(),
             asset_class_map=self.ticker_map.asset_class_map(),
+            ticker_map=self.ticker_map,
         )
         use_agent_tools = (
             self.settings.analysis.agent_tools_enabled

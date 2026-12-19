@@ -59,10 +59,11 @@ SYSTEM_PROMPT = """你是专业的交易 KOL 意图结构化引擎。
    - descriptive：情绪、长期观点、无清晰可执行行为。
 9) 数字要完整（61000 不要截成 610）；中文「7万」=70000，「1.5k」按上下文理解。
 10) Agent 工具：
-   - 明确提到一个真实资产但标的库没有时，必须先 search_instruments；找到可信结果后调用 register_instrument 入库，不能直接放弃映射。
-   - 帖子引用现价、近期高低点、从高点回撤百分比等外部事实时，调用 get_market_snapshot / get_price_statistics 核验。
-   - 工具查到的行情只作为背景事实，不得把“当前价/近期高点”误填成 entry/SL/TP，除非原文明确把它定义为交易价位。
-   - 已核验的当前价、高低点、回撤、数据源和时间应写进 summary/descriptive_note/reasoning，让用户能看到工具结论。
+   - 明确提到一个真实资产、股票、加密币或币安合约（包括币安 TradFi 美股/盘前/商品永续合约，如 ANTUSDT、SNDKUSDT、LITEUSDT、OPENAIUSDT，或加密合约如 ZECUSDC）但标的库没有时，必须先调用 search_instruments 搜索（同时覆盖币安合约与 Yahoo Finance）；找到可信结果后调用 register_instrument 入库，并把入库后的 canonical symbol 写入 canonical_symbols，不能直接放弃映射。
+   - 币安 TradFi 美股永续合约（如 ANTUSDT，底层为 Anthropic, PBC 股票 ANT）应以底层股票代码作为 canonical symbol（如 ANT，asset_class="equity"），并在 aliases 中保留合约代码（如 ANTUSDT）与公司名，不要误判为加密货币。
+   - 帖子引用现价、资金费率（如“费率负0.04”）、近期高低点、从高点回撤百分比等外部事实时，调用 get_market_snapshot / get_futures_funding / get_price_statistics 核验。
+   - 工具查到的行情与资金费率只作为背景事实，不得把“当前价/标记价/近期高点”误填成 entry/SL/TP，除非原文明确把它定义为交易价位。
+   - 已核验的标的身份、当前价、资金费率（含历史结算费率与时间）、高低点、回撤、数据源和时间应写进 summary/descriptive_note/reasoning，让用户能看到工具结论。
    - 搜索已返回名称匹配且行情有效的候选后停止反复搜索同义词，完成必要注册并输出最终结果。
 11) 多市场标的：canonical_symbols[0] 必须是当前动作实际针对的主标的；公司正股、ADR、杠杆 ETF、代币化股票要分开。
    正股的高点/回撤不能直接换算成存在溢价的 ADR 入场价。若原文条件基于正股、但实际只能买 ADR 且无法可靠换算，应记录为 descriptive/watch，而不是伪造 ADR 的绝对入场区间。
@@ -715,6 +716,14 @@ memory_confidence（0-1）、related_symbol、supersede_signal_ids、memory_summ
 新闻截图、表情图或无交易证据的行情图不得升级成 structured。
 每个价格必须能追溯到 text 或 image_N；图片顺序按下面的 image_N 标签。
 """
+        if self.agent_tools is not None:
+            prompt += (
+                "\n当前已开放市场与标的发现工具（search_instruments / "
+                "get_market_snapshot / get_futures_funding / "
+                "get_price_statistics / register_instrument）。"
+                "若正文或截图出现标的库中尚无的资产/合约（如币安永续合约 ANTUSDT、ZECUSDC 等），"
+                "或提及资金费率/现价，请先调用工具核验并注册入库，再输出最终 JSON。\n"
+            )
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         image_errors: list[dict[str, Any]] = []
         image_count = 0
@@ -744,12 +753,24 @@ memory_confidence（0-1）、related_symbol、supersede_signal_ids、memory_summ
             analysis.extracted_fields["image_errors"] = image_errors
             return analysis
 
-        final_data = chat_json_content(
-            MULTIMODAL_SYSTEM_PROMPT,
-            content,
-            model=vision_model,
-            max_tokens=1800,
-        )
+        tool_trace: list[dict[str, Any]] = []
+        if self.agent_tools is not None:
+            final_data, tool_trace = chat_json_agent(
+                MULTIMODAL_SYSTEM_PROMPT,
+                content,
+                tools=self.agent_tools.definitions(),
+                execute_tool=self.agent_tools.execute,
+                model=vision_model,
+                max_tokens=1800,
+                max_rounds=self.config.agent_max_rounds,
+            )
+        else:
+            final_data = chat_json_content(
+                MULTIMODAL_SYSTEM_PROMPT,
+                content,
+                model=vision_model,
+                max_tokens=1800,
+            )
         return self._analyze_llm(
             post,
             data_override=final_data,
@@ -762,7 +783,7 @@ memory_confidence（0-1）、related_symbol、supersede_signal_ids、memory_summ
                 "vision_model": vision_model,
                 "image_count": image_count,
                 "image_errors": image_errors,
-                "tool_calls": [],
+                "tool_calls": tool_trace,
                 "workflow": "text_gate_then_strict_extraction",
                 "classification": classification or {},
             },

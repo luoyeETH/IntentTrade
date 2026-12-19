@@ -176,6 +176,144 @@ def test_bstock_pair_candidates():
     assert "SNDKBUSDT" in bstock_pair_candidates("SNDK")
     assert "TSLABUSDT" in bstock_pair_candidates("TSLA")
     assert "NVDABUSDT" in bstock_pair_candidates("NVDA")
+    ant_pairs = bstock_pair_candidates("ANT")
+    assert "ANTBUSDT" in ant_pairs
+    # Must never emit bare ANTUSDT on Spot (collides with delisted Aragon crypto pair).
+    assert "ANTUSDT" not in ant_pairs
+
+
+def test_binance_futures_catalog_search_and_funding(monkeypatch):
+    provider = KlineProvider(cache_ttl_seconds=0)
+    fake_exchange_info = {
+        "symbols": [
+            {
+                "symbol": "ANTUSDT",
+                "pair": "ANTUSDT",
+                "baseAsset": "ANT",
+                "quoteAsset": "USDT",
+                "status": "TRADING",
+                "contractType": "TRADIFI_PERPETUAL",
+                "underlyingType": "EQUITY",
+                "underlyingSubType": ["TradFi"],
+            },
+            {
+                "symbol": "ANTHROPICUSDT",
+                "pair": "ANTHROPICUSDT",
+                "baseAsset": "ANTHROPIC",
+                "quoteAsset": "USDT",
+                "status": "SETTLING",
+                "contractType": "TRADIFI_PERPETUAL",
+                "underlyingType": "PREMARKET",
+                "underlyingSubType": ["TradFi"],
+            },
+            {
+                "symbol": "ZECUSDC",
+                "pair": "ZECUSDC",
+                "baseAsset": "ZEC",
+                "quoteAsset": "USDC",
+                "status": "TRADING",
+                "contractType": "PERPETUAL",
+                "underlyingType": "COIN",
+                "underlyingSubType": ["Crypto"],
+            },
+        ]
+    }
+
+    def fake_get_json(url, params=None, prefer_direct=False):
+        if "exchangeInfo" in url:
+            return fake_exchange_info
+        if "premiumIndex" in url:
+            assert params == {"symbol": "ANTUSDT"}
+            return {
+                "symbol": "ANTUSDT",
+                "markPrice": "154.32",
+                "indexPrice": "154.46",
+                "lastFundingRate": "-0.00040000",
+                "nextFundingTime": 1_797_667_200_000,
+                "time": 1_797_652_906_000,
+            }
+        if "fundingRate" in url:
+            return [
+                {
+                    "symbol": "ANTUSDT",
+                    "fundingTime": 1_797_580_800_000,
+                    "fundingRate": "-0.00054104",
+                    "markPrice": "139.04",
+                }
+            ]
+        return None
+
+    monkeypatch.setattr(provider, "_get_json_binance", fake_get_json)
+
+    hits = provider.search_binance_futures("币安ant合约")
+    assert hits[0]["symbol"] == "ANTUSDT"
+    assert hits[0]["asset_class"] == "equity"
+    assert hits[0]["canonical_symbol"] == "ANT"
+
+    zec = provider.resolve_binance_futures_contract("ZEC-USD", asset_class="crypto")
+    assert zec is not None and zec["symbol"] == "ZECUSDC"
+
+    info = provider.get_binance_futures_info("ANTUSDT", funding_limit=5)
+    assert info is not None
+    assert info["futures_symbol"] == "ANTUSDT"
+    assert info["mark_price"] == 154.32
+    assert info["last_funding_rate_pct"] == -0.04
+    assert len(info["recent_funding_rates"]) == 1
+    assert info["recent_funding_rates"][0]["funding_rate_pct"] == -0.054104
+
+
+def test_get_last_price_skips_delisted_spot_and_falls_back_to_futures(monkeypatch):
+    provider = KlineProvider(cache_ttl_seconds=0)
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, params=None):
+            if "api/v3/ticker/price" in url:
+                return FakeResp(200, {"symbol": params["symbol"], "price": "7.407"})
+            return FakeResp(400, {"code": -1121})
+
+    monkeypatch.setattr("intent_trade.market.klines.httpx.Client", FakeClient)
+    monkeypatch.setattr(provider, "is_binance_spot_trading", lambda pair: False)
+    monkeypatch.setattr(
+        provider,
+        "resolve_binance_futures_contract",
+        lambda sym, asset_class=None: {
+            "symbol": "FOOUSDT",
+            "canonical_symbol": "FOO-USD",
+        },
+    )
+    monkeypatch.setattr(
+        provider,
+        "_get_json_binance",
+        lambda url, params=None, prefer_direct=False: {
+            "symbol": "FOOUSDT",
+            "price": "123.45",
+        },
+    )
+
+    price, psym, tag = provider.get_last_price("FOO-USD", asset_class="crypto")
+    assert price == 123.45
+    assert psym == "FOOUSDT"
+    assert tag == "binance_futures"
 
 
 def test_get_klines_equity_prefers_bstock_then_yfinance():

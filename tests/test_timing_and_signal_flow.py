@@ -282,6 +282,171 @@ def test_multimodal_uses_text_gate_before_strict_image_extraction(
     assert analysis.extracted_fields["memory"]["relation"] == "uncertain"
 
 
+def test_multimodal_uses_agent_tools_to_discover_and_register_binance_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    learned = tmp_path / "learned.yaml"
+    ticker_map = TickerMap(
+        ROOT / "config" / "ticker_aliases.yaml",
+        learned_path=learned,
+    )
+
+    class FakeMarket:
+        def register_instrument(self, symbol, *, asset_class, yfinance_symbol):
+            return None
+
+        def search_binance_futures(self, query, limit=8):
+            return [
+                {
+                    "symbol": "ANTUSDT",
+                    "pair": "ANTUSDT",
+                    "base_asset": "ANT",
+                    "quote_asset": "USDT",
+                    "status": "TRADING",
+                    "contract_type": "TRADIFI_PERPETUAL",
+                    "underlying_type": "EQUITY",
+                    "underlying_sub_type": ["TradFi"],
+                    "asset_class": "equity",
+                    "canonical_symbol": "ANT",
+                }
+            ]
+
+        def is_binance_spot_trading(self, pair):
+            return pair == "ANTBUSDT"
+
+        def get_binance_futures_info(self, symbol, asset_class=None, funding_limit=12):
+            return {
+                "futures_symbol": "ANTUSDT",
+                "canonical_symbol": "ANT",
+                "base_asset": "ANT",
+                "quote_asset": "USDT",
+                "status": "TRADING",
+                "contract_type": "TRADIFI_PERPETUAL",
+                "underlying_type": "EQUITY",
+                "underlying_sub_type": ["TradFi"],
+                "asset_class": "equity",
+                "mark_price": 154.32,
+                "index_price": 154.46,
+                "last_funding_rate": -0.0004,
+                "last_funding_rate_pct": -0.04,
+                "next_funding_time": "2026-12-19T08:00:00Z",
+                "timestamp": "2026-12-19T04:00:00Z",
+                "recent_funding_rates": [],
+                "source": "binance_futures",
+            }
+
+    import yfinance as yf
+
+    monkeypatch.setattr(
+        yf,
+        "Search",
+        lambda q, **_kw: type(
+            "S",
+            (),
+            {
+                "quotes": [
+                    {
+                        "symbol": "ANT",
+                        "quoteType": "EQUITY",
+                        "longname": "Anthropic, PBC",
+                        "exchDisp": "NASDAQ",
+                    }
+                ]
+            },
+        )(),
+    )
+
+    def fake_chat_json(system, user, **kwargs):
+        assert system == intent_module.CLASSIFIER_SYSTEM_PROMPT
+        return {
+            "category": "trade_action",
+            "is_trade_relevant": True,
+            "confidence": 0.92,
+            "mentioned_instruments": ["币安ant合约", "ant"],
+            "text_evidence": ["做多了125w刀 ant"],
+            "image_analysis_warranted": True,
+            "summary": "做多币安 ANT 合约",
+            "reasoning": "明确实盘做多",
+        }
+
+    def fake_chat_json_agent(system, content, *, tools, execute_tool, **kwargs):
+        assert system == intent_module.MULTIMODAL_SYSTEM_PROMPT
+        assert isinstance(content, list)
+        assert any(block.get("type") == "image" for block in content)
+        tool_names = {t["name"] for t in tools}
+        assert {"search_instruments", "get_futures_funding", "register_instrument"} <= tool_names
+
+        s_out = execute_tool("search_instruments", {"query": "ANTUSDT"})
+        f_out = execute_tool("get_futures_funding", {"symbol": "ANTUSDT"})
+        r_out = execute_tool(
+            "register_instrument",
+            {
+                "symbol": "ANT",
+                "name": "Anthropic, PBC",
+                "asset_class": "equity",
+                "aliases": ["ANT", "ANTUSDT", "Anthropic", "币安ant合约"],
+            },
+        )
+        trace = [
+            {"round": 1, "tool": "search_instruments", "input": {"query": "ANTUSDT"}, "output": s_out},
+            {"round": 1, "tool": "get_futures_funding", "input": {"symbol": "ANTUSDT"}, "output": f_out},
+            {"round": 2, "tool": "register_instrument", "input": {"symbol": "ANT"}, "output": r_out},
+        ]
+        return (
+            {
+                "mentions": ["币安ant合约", "ant", "ANTUSDT"],
+                "canonical_symbols": ["ANT"],
+                "direction": "long",
+                "action": "open",
+                "position_state": "entered",
+                "entry_mode": "market",
+                "signal_type": "structured",
+                "entry_price": 140.40399,
+                "confidence": 0.96,
+                "summary": "已做多 Anthropic (ANT / 币安 ANTUSDT 永续合约)，开仓价 140.40399",
+                "descriptive_note": "已核验币安 ANTUSDT 永续合约对应 Anthropic, PBC (ANT)",
+                "evidence": {"entry": "image_1: 开仓价格 140.40399"},
+            },
+            trace,
+        )
+
+    monkeypatch.setenv("INTENT_TRADE_LLM_KEY", "test-key")
+    monkeypatch.setattr(intent_module, "chat_json", fake_chat_json)
+    monkeypatch.setattr(intent_module, "chat_json_agent", fake_chat_json_agent)
+    monkeypatch.setattr(
+        intent_module,
+        "chat_json_content",
+        lambda *a, **k: pytest.fail("agent-enabled multimodal must use chat_json_agent"),
+    )
+    monkeypatch.setattr(
+        intent_module,
+        "image_source_from_url",
+        lambda url: {"type": "base64", "media_type": "image/jpeg", "data": "img"},
+    )
+
+    analyzer = IntentAnalyzer(
+        ticker_map,
+        AnalysisConfig(mode="llm", agent_tools_enabled=True),
+        market=FakeMarket(),
+    )
+    post = SocialPost(
+        id="ant-mm-post",
+        author_username="xy_xtony",
+        text="币安ant合约，费率负0.04，做多了125w刀 ant",
+        created_at=_now(),
+        media_urls=["https://pbs.twimg.com/media/ant.jpg"],
+    )
+
+    analysis = analyzer.analyze(post)
+    assert analysis.canonical_symbols == ["ANT"]
+    assert analysis.signal_type == SignalType.STRUCTURED
+    assert analysis.entry_price == 140.40399
+    assert len(analysis.extracted_fields["tool_calls"]) == 3
+    assert ticker_map.resolve("ANTUSDT") == "ANT"
+    assert ticker_map.asset_class_of("ANT") == "equity"
+
+
 def test_non_trade_text_gate_skips_image_and_strict_extraction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

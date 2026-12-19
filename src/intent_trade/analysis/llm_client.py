@@ -158,7 +158,7 @@ def chat_json_content(
 
 def chat_json_agent(
     system: str,
-    user: str,
+    user: str | list[dict[str, Any]],
     *,
     tools: list[dict[str, Any]],
     execute_tool: Callable[[str, dict[str, Any]], dict[str, Any]],
@@ -168,7 +168,7 @@ def chat_json_agent(
     timeout: Optional[float] = None,
     max_retries: Optional[int] = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Run an Anthropic-compatible tool loop and parse the final JSON object."""
+    """Run an Anthropic-compatible tool loop (text or multimodal) and parse the final JSON object."""
 
     api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("INTENT_TRADE_LLM_KEY")
     if not api_key:

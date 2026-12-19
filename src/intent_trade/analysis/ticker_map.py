@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -28,8 +29,28 @@ class TickerMap:
         )
         self.by_symbol: dict[str, InstrumentMeta] = {}
         self._alias_index: dict[str, str] = {}
+        self._learned_mtime_ns: Optional[int] = None
+        self._lock = threading.RLock()
         self._load()
         self._load_learned()
+
+    def _current_learned_mtime_ns(self) -> Optional[int]:
+        try:
+            return self.learned_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def reload_if_changed(self) -> bool:
+        """Reload learned instruments/aliases if another Pipeline persisted updates."""
+        current = self._current_learned_mtime_ns()
+        if current == self._learned_mtime_ns:
+            return False
+        with self._lock:
+            current = self._current_learned_mtime_ns()
+            if current == self._learned_mtime_ns:
+                return False
+            self._load_learned()
+            return True
 
     def _norm(self, s: object) -> str:
         s = str(s).strip().lower()
@@ -88,6 +109,7 @@ class TickerMap:
             )
 
     def _load_learned(self) -> None:
+        self._learned_mtime_ns = self._current_learned_mtime_ns()
         if not self.learned_path.exists():
             return
         raw = yaml.safe_load(self.learned_path.read_text(encoding="utf-8")) or {}
@@ -187,6 +209,7 @@ class TickerMap:
             )
             for alias in merged_aliases:
                 self._persist_learned(alias, canonical, reason=reason)
+            self._learned_mtime_ns = self._current_learned_mtime_ns()
         return self.by_symbol[canonical]
 
     def learn_alias(
@@ -227,31 +250,38 @@ class TickerMap:
             yaml.safe_dump(data, allow_unicode=True, sort_keys=True),
             encoding="utf-8",
         )
+        self._learned_mtime_ns = self._current_learned_mtime_ns()
 
     def resolve(self, token: str) -> Optional[str]:
+        self.reload_if_changed()
         key = self._norm(token)
         return self._alias_index.get(key)
 
     def yfinance_symbol(self, symbol: str) -> str:
+        self.reload_if_changed()
         im = self.by_symbol.get(symbol)
         if im and im.yfinance_symbol:
             return im.yfinance_symbol
         return symbol
 
     def yfinance_map(self) -> dict[str, str]:
+        self.reload_if_changed()
         return {
             sym: (im.yfinance_symbol or sym) for sym, im in self.by_symbol.items()
         }
 
     def asset_class_map(self) -> dict[str, str]:
+        self.reload_if_changed()
         return {sym: (im.asset_class or "other") for sym, im in self.by_symbol.items()}
 
     def asset_class_of(self, symbol: str) -> str:
+        self.reload_if_changed()
         resolved = self.resolve(symbol) or symbol
         im = self.by_symbol.get(resolved)
         return (im.asset_class if im else "other") or "other"
 
     def catalog_for_prompt(self) -> list[dict]:
+        self.reload_if_changed()
         return [
             {
                 "symbol": s,

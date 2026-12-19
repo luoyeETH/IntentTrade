@@ -28,9 +28,9 @@ class TwitterConfig(BaseModel):
     # analysis workers, without requiring a browser or manual 拉帖.
     auto_poll: bool = True
     auto_poll_max_analyze: int = 1
-    # Disable open-ended market tool loops on the bounded two-stage background
-    # path. Interactive tools can still use agent calls when this is false.
-    auto_poll_agent_tools: bool = False
+    # Enable bounded market/instrument discovery tools on background analysis so
+    # newly mentioned Binance contracts and equities can be verified and registered.
+    auto_poll_agent_tools: bool = True
 
 
 class MarketConfig(BaseModel):
@@ -48,6 +48,7 @@ class MarketConfig(BaseModel):
     # Default: public data host (works without proxy). With INTENT_TRADE_HTTP_PROXY
     # you can point this at https://api.binance.com for the main market API.
     binance_data_base_url: str = "https://data-api.binance.vision"
+    binance_futures_base_url: str = "https://fapi.binance.com"
     okx_base_url: str = "https://www.okx.com"
     kline_default_limit: int = 300
     # Optional override; otherwise INTENT_TRADE_HTTP_PROXY / HTTPS_PROXY / ALL_PROXY

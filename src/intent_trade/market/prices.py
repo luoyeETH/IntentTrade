@@ -11,7 +11,7 @@ import math
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from intent_trade.config import Settings
 from intent_trade.market.klines import KlineProvider, KlineResult
@@ -25,10 +25,12 @@ class MarketDataService:
         yf_symbol_map: dict[str, str] | None = None,
         prefer_fallback: bool | None = None,
         asset_class_map: dict[str, str] | None = None,
+        ticker_map: Any = None,
     ):
         self.settings = settings
         self.yf_symbol_map = yf_symbol_map or {}
         self.asset_class_map = asset_class_map or {}
+        self._ticker_map = ticker_map
         self.cache_dir = settings.data_dir / "cache" / "prices"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._mem: dict[str, tuple[float, list[MarketBar]]] = {}
@@ -50,6 +52,9 @@ class MarketDataService:
             binance_base_url=getattr(
                 m, "binance_data_base_url", "https://data-api.binance.vision"
             ),
+            binance_futures_base_url=getattr(
+                m, "binance_futures_base_url", "https://fapi.binance.com"
+            ),
             okx_base_url=getattr(m, "okx_base_url", "https://www.okx.com"),
             cache_ttl_seconds=int(getattr(m, "kline_cache_ttl_seconds", 30) or 30),
             preferred_crypto=str(
@@ -60,10 +65,38 @@ class MarketDataService:
         )
 
     def resolve_yf_symbol(self, symbol: str) -> str:
-        return self.yf_symbol_map.get(symbol, symbol)
+        if symbol in self.yf_symbol_map:
+            return self.yf_symbol_map[symbol]
+        if self._ticker_map is not None:
+            return self._ticker_map.yfinance_symbol(symbol)
+        return symbol
 
     def asset_class_of(self, symbol: str) -> str:
-        return self.asset_class_map.get(symbol, "other")
+        if symbol in self.asset_class_map:
+            return self.asset_class_map[symbol]
+        if self._ticker_map is not None:
+            return self._ticker_map.asset_class_of(symbol)
+        return "other"
+
+    def search_binance_futures(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        return self.klines.search_binance_futures(query, limit=limit)
+
+    def get_binance_futures_info(
+        self,
+        symbol: str,
+        *,
+        asset_class: str | None = None,
+        funding_limit: int = 12,
+    ) -> Optional[dict[str, Any]]:
+        kind = asset_class or self.asset_class_of(symbol)
+        return self.klines.get_binance_futures_info(
+            symbol,
+            asset_class=(kind if kind != "other" else None),
+            funding_limit=funding_limit,
+        )
+
+    def is_binance_spot_trading(self, pair: str) -> Optional[bool]:
+        return self.klines.is_binance_spot_trading(pair)
 
     def register_instrument(
         self,

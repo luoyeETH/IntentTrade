@@ -287,7 +287,7 @@ def start() -> None:
     interval = max(15, int(tw.poll_interval_seconds or 60))
     jitter = max(0, int(getattr(tw, "poll_jitter_seconds", 0) or 0))
     max_analyze = max(1, int(getattr(tw, "auto_poll_max_analyze", 1) or 1))
-    agent_tools_enabled = bool(getattr(tw, "auto_poll_agent_tools", False))
+    agent_tools_enabled = bool(getattr(tw, "auto_poll_agent_tools", True))
 
     if (_fetch_thread and _fetch_thread.is_alive()) or (
         _analysis_thread and _analysis_thread.is_alive()

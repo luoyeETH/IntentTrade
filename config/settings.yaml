@@ -47,8 +47,9 @@ twitter:
   # serve process keeps pulling while online (independent of browser)
   auto_poll: true
   auto_poll_max_analyze: 1
-  # Low-latency background analysis; interactive tools still keep agent tools.
-  auto_poll_agent_tools: false
+  # Enable bounded market/instrument discovery tools during background analysis
+  # so Binance perpetuals, TradFi equity contracts, and new tickers auto-register.
+  auto_poll_agent_tools: true
 
 market:
   # yfinance symbols; aliases resolved via ticker map first
@@ -71,6 +72,7 @@ market:
   # Public data host works direct; set INTENT_TRADE_HTTP_PROXY in .env for
   # api.binance.com if you switch base URL to the main site.
   binance_data_base_url: https://data-api.binance.vision
+  binance_futures_base_url: https://fapi.binance.com
   okx_base_url: https://www.okx.com
   kline_default_limit: 300
   # leave empty — read INTENT_TRADE_HTTP_PROXY / HTTPS_PROXY / ALL_PROXY from env
